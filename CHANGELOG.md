@@ -11,6 +11,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **Host sampling without a top-k sorts only the candidates it needs** (`fn/runtime/sampling_host.h`, `fn/muse_glimmer/muse_glimmer_engine.cpp`): over a 202,048-token vocabulary `top_p 0.95` takes `5.6 ms` a row (was `13.2`) and `min_p 0.05` takes `1.2 ms` (was `12.4`), with the same pick in every tested row. Applies to the engines that serve `top_k 0`.
 
 ### Fixed
+- **F16 vision projectors load on Qwen4** (`fn/vision/weights.cpp`): `mmproj-*-f16.gguf` files from llama.cpp's `--outtype f16` (e.g. bartowski's) were refused at launch with `v.patch_embd.weight is f16, not f32`. The matrices are now rounded to BF16 and the patch kernels widened to F32 at load; BF16 projectors load exactly as before.
 - **Two-slot rounds no longer train the single-slot depth controller** (`fn/runtime/runtime.cpp`). A joint round is capped at depth 2, but with `--fnfl-mtp-tau ev` it was recorded as a deeper draft whose last rows all missed, so a conversation drafted too shallow for a while after its neighbour finished. The same holds for a member that leaves the round and verifies alone, including under `--fnfl-hybrid`. Qwen4 on 2x RX 6900 XT with `--fnfl-deterministic` (same text before and after): `192.1 -> 196.3 t/s` over the solo tail, about +8% in its first second.
 
 ### Verification and compatibility

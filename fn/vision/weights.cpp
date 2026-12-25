@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace fn::vision {
 
@@ -21,6 +22,43 @@ std::string block_name(const vtensor_rule & r, int32_t b) {
 
 const char * fmt_type(vfmt f) {
     return f == vfmt::bf16 ? "bf16" : "f32";
+}
+
+// whether load_host reads a file tensor of type s for a rule of format f: the profile's own format, or F16 (llama.cpp's
+// --outtype f16 projectors, e.g. mmproj-*-f16.gguf, store both the matrices and the patch kernels F16)
+bool reads_type(vfmt f, const std::string & s) {
+    return s == fmt_type(f) || s == "f16";
+}
+
+// one FP16 word as F32, exact (subnormals, infinities and NaNs included)
+float f16_f32(uint16_t h) {
+    const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+    const uint32_t mag  = h & 0x7fffu;
+    float          f;
+    if (mag >= 0x7c00u) {
+        const uint32_t u = sign | 0x7f800000u | ((mag & 0x3ffu) << 13);
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    }
+    if (mag < 0x0400u) {
+        f = std::ldexp(float(mag), -24);
+        return sign != 0 ? -f : f;
+    }
+    const uint32_t u = sign | ((mag << 13) + ((127u - 15u) << 23));
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+// one FP16 word as BF16, rounded to nearest, ties to even: the inverse of a converter's BF16 -> F16 cast wherever that
+// cast was exact (BF16 has 7 mantissa bits, F16 10), so an F16 projector's normal values come back as the BF16 words
+uint16_t f16_bf16(uint16_t h) {
+    const float f = f16_f32(h);
+    uint32_t    u;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7fffffffu) > 0x7f800000u) {
+        return uint16_t((u >> 16) | 0x40u);
+    }
+    return uint16_t((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
 }
 
 // the first mismatch between the file and profile p, or empty
@@ -87,8 +125,8 @@ std::string mismatch(const std::string & path, const fnfl_gguf_dir & dir, const 
             if (it == dir.tensors.end()) {
                 return "no tensor " + name;
             }
-            if (it->type_name != fmt_type(r.f)) {
-                return name + " is " + it->type_name + ", not " + fmt_type(r.f);
+            if (!reads_type(r.f, it->type_name)) {
+                return name + " is " + it->type_name + ", not " + fmt_type(r.f) + " or f16";
             }
             for (int32_t d = 0; d < 4; ++d) {
                 if (it->ne[d] != r.ne[d]) {
@@ -163,6 +201,13 @@ bool load_host(const std::string & path, host_weights & w, std::string & err) {
     bool       ok    = true;
     const auto get32 = [&](int32_t part, int32_t b, std::vector<float> & out) {
         const fnfl_gguf_tensor & t = find(p.t[part].per_block ? block_name(p.t[part], b) : p.t[part].name);
+        if (t.type_name == "f16") {
+            std::vector<uint16_t> h(t.bytes / sizeof(uint16_t));
+            ok = ok && t.bytes % sizeof(uint16_t) == 0 && f.read(t.offset, h.data(), t.bytes);
+            out.resize(h.size());
+            std::transform(h.begin(), h.end(), out.begin(), f16_f32);
+            return;
+        }
         out.resize(t.bytes / sizeof(float));
         ok = ok && t.bytes % sizeof(float) == 0 && f.read(t.offset, out.data(), t.bytes);
     };
@@ -170,6 +215,9 @@ bool load_host(const std::string & path, host_weights & w, std::string & err) {
         const fnfl_gguf_tensor & t = find(p.t[part].per_block ? block_name(p.t[part], b) : p.t[part].name);
         out.resize(t.bytes / sizeof(uint16_t));
         ok = ok && t.bytes % sizeof(uint16_t) == 0 && f.read(t.offset, out.data(), t.bytes);
+        if (t.type_name == "f16") {
+            std::transform(out.begin(), out.end(), out.begin(), f16_bf16);
+        }
     };
     std::vector<float> p0, p1;
     get32(vp_patch0, 0, p0);

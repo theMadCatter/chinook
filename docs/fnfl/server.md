@@ -145,7 +145,7 @@ These exist for the engine's own checks and are not for serving.
 The server stops at load with a message for:
 
 - `--embedding` or `--rerank`
-- `--mmproj` with any projector other than the model's own `mmproj-BF16.gguf`, or `--mmproj-url`
+- `--mmproj` with any projector other than the model's own (`mmproj-BF16.gguf`, or its F16 conversion), or `--mmproj-url`
 - `--lora-init-without-apply` (Chinook merges `--lora` / `--lora-scaled` adapters at load time)
 - `--lora` or `--lora-scaled` with `--fnfl-split-layer` (the follower cannot load adapters)
 
