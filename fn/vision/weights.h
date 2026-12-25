@@ -3,8 +3,8 @@
 // VIS1: the projector file's weights. load_host reads the file through the GGUF reader (fn/borrowed), resolves it
 // against the compiled profiles (profile.h) and keeps every tensor as stored: BF16 matrices as their 16-bit words, F32
 // as F32. An F16 projector (llama.cpp's --outtype f16) loads too: its matrices are rounded to BF16, its patch kernels
-// widened to F32. The two patch kernels are folded into one (summed in F64, rounded once to F32): for one image both
-// see the same frame. range_check is the load-time proof that every FP16 operand of the encoder stays finite for any
+// widened exactly to F32. The two patch kernels are folded into one (summed in F64, rounded once to F32): for one
+// image both see the same frame. range_check is the load-time proof that every FP16 operand of the encoder stays finite for any
 // image; upload places a block range (and optionally the patch embedding and the merger) on one card, the matrices
 // converted once to FP16 for the prompt path's tensor-core product (pd_convert_bf16, with its per-row 2^-e column
 // scale).

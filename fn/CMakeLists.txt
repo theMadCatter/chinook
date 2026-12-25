@@ -379,6 +379,15 @@ target_link_libraries(fnfl-lora-test PRIVATE fnfl-borrowed ggml-base)
 target_include_directories(fnfl-lora-test SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include)
 add_dependencies(fnfl-lora-test fnfl-check-includes)
 
+# VIS1: F16 projector loading in fn/vision/weights.cpp (CPU-only, no CUDA/HIP, no imported ggml): synthetic
+# projector files, F16 matrices rounded to BF16, F16 patch kernels widened exactly to F32, BF16 files unchanged
+add_executable(fnfl-vision-weights-test EXCLUDE_FROM_ALL
+    vision/weights_test.cpp
+    vision/weights.cpp)
+fnfl_target_flags(fnfl-vision-weights-test)
+target_link_libraries(fnfl-vision-weights-test PRIVATE fnfl-borrowed ggml-base)
+add_dependencies(fnfl-vision-weights-test fnfl-check-includes)
+
 # Native in-place BF16 PLE decode/gather/prefetch and --fnfl-ple-gguf validation CPU-only unit test
 add_executable(fnfl-ple-host-test EXCLUDE_FROM_ALL
     runtime/ple_host_test.cpp
