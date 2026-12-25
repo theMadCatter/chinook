@@ -3,11 +3,23 @@
 # build otherwise.
 
 option(FNFL_HIP "FNFL: build for AMD ROCm HIP instead of NVIDIA CUDA" OFF)
+option(CHINOOK_NEMOCHONK "Chinook: build the NemoChonk-Volta CUDA sm_70 engine for Mistral 5 Nano (auto-OFF on HIP)" ON)
 option(FNFL_PASCAL "FNFL: Pascal (sm_61) 30-SM / 48 KiB shared-memory mode (auto-ON when CMAKE_CUDA_ARCHITECTURES includes 60 or 61)" OFF)
 option(FNFL_TURING "FNFL: Turing (sm_75) 64 KiB shared-memory mode (auto-ON when CMAKE_CUDA_ARCHITECTURES includes 75)" OFF)
 set(FNFL_MODEL "qwen4" CACHE STRING "FNFL target model: qwen4 (default), flash_next (512-expert IQ3_XXS), flash_next_coder (256-expert IQ1_M)")
 if (FNFL_MODEL STREQUAL "qwen4")
-    set(FNFL_MODEL_DEFS FNFL_MODEL_QWEN4=1)
+    # Test-time routed top-k (e.g. 16 on the k=8 checkpoint); pair a value above 8 with --fnfl-route-norm-k 8
+    # ("Watch Your Norms" Eq. 4). Compile time: the router epilogue, expert kernels and X-ROUTE are sized by it.
+    set(FNFL_QWEN4_TOPK "8" CACHE STRING "FNFL qwen4: routed experts a token (checkpoint: 8)")
+    if (NOT FNFL_QWEN4_TOPK MATCHES "^([1-9]|1[0-6])$")
+        message(FATAL_ERROR "FNFL_QWEN4_TOPK must be 1..16 (down's 5-row dn_smem fits Volta's 96 KiB up to 16), got: ${FNFL_QWEN4_TOPK}")
+    endif()
+    if (FNFL_QWEN4_TOPK GREATER 8 AND (FNFL_HIP OR FNFL_PASCAL OR FNFL_TURING OR NOT CMAKE_CUDA_ARCHITECTURES MATCHES "^70(-real|-virtual)?$"))
+        message(FATAL_ERROR "FNFL_QWEN4_TOPK above 8 is experimental and Volta-only (CMAKE_CUDA_ARCHITECTURES=70: "
+                            "96 KiB shared memory a block for down's 5-row routing capacity)")
+    endif()
+    set(FNFL_MODEL_DEFS FNFL_MODEL_QWEN4=1 FNFL_QWEN4_TOPK=${FNFL_QWEN4_TOPK})
+    message(STATUS "FNFL qwen4 routed top-k: ${FNFL_QWEN4_TOPK}")
     set(FNFL_PLACEMENT_SRC model/placement.cpp)
 elseif (FNFL_MODEL STREQUAL "flash_next")
     set(FNFL_MODEL_DEFS FNFL_MODEL_FLASH_NEXT=1 FNFL_MODEL_FN=1)
@@ -211,8 +223,15 @@ add_library(fnfl-dflash2 STATIC
 fnfl_target_flags(fnfl-dflash2)
 target_compile_options(fnfl-dflash2 PRIVATE
     ${FNFL_GPU_STRICT_FLAGS})
-target_link_libraries(fnfl-dflash2 PUBLIC fnfl-gpu-rt fnfl-gpu-blas)
+target_link_libraries(fnfl-dflash2 PUBLIC fnfl-borrowed fnfl-grids fnfl-gpu-rt fnfl-gpu-blas)
 add_dependencies(fnfl-dflash2 fnfl-check-includes)
+
+# Standalone engine virtual interface and static descriptor registry (pure C++17 host code, zero GPU/ggml deps)
+add_library(fnfl-engine-iface STATIC
+    runtime/engine_iface.cpp
+    runtime/engine_iface.h)
+fnfl_target_flags(fnfl-engine-iface)
+add_dependencies(fnfl-engine-iface fnfl-check-includes)
 
 # the runtime: request flow per slot; it holds the loaded model (R1)
 add_library(fnfl-runtime STATIC
@@ -225,18 +244,22 @@ add_library(fnfl-runtime STATIC
     runtime/layer_run.h
     runtime/page_cache.cpp
     runtime/page_cache.h
+    runtime/penalty_host.h
     runtime/ple_host.cpp
     runtime/ple_host.h
     runtime/prefill.cpp
     runtime/prefill.h
     runtime/runtime.cpp
     runtime/runtime.h
+    runtime/symbolic_draft.cpp
+    runtime/symbolic_draft.h
     runtime/target.cpp
     runtime/target.h
     runtime/think_budget.cpp
     runtime/think_budget.h
     runtime/versions.cpp
     runtime/versions.h
+    runtime/vision_cache.h
     runtime/vision_service.cpp
     runtime/vision_service.h
     runtime/stage.cpp
@@ -249,10 +272,12 @@ add_library(fnfl-runtime STATIC
     runtime/pace_test.cpp
     runtime/pipe.cpp
     runtime/pipe.h
+    runtime/cartridge_store.cpp
+    runtime/cartridge_store.h
     runtime/state_blob.cpp
     runtime/state_blob.h)
 fnfl_target_flags(fnfl-runtime)
-target_link_libraries(fnfl-runtime PUBLIC fnfl-model fnfl-dflash2 fnfl-vision fnfl-borrowed fnfl-quant fnfl-kernels-embed fnfl-link
+target_link_libraries(fnfl-runtime PUBLIC fnfl-engine-iface fnfl-model fnfl-dflash2 fnfl-vision fnfl-borrowed fnfl-quant fnfl-kernels-embed fnfl-link
     fnfl-gpu-nvtx)  # TTTS7: the host phases' ranges (header-only NVTX 3)
 
 # borrowed llama.cpp and ggml CPU code, behind plain interfaces: the GGUF reader only. No GPU code
@@ -260,7 +285,9 @@ add_library(fnfl-borrowed STATIC
     borrowed/gguf_meta.cpp
     borrowed/gguf_meta.h
     borrowed/gguf_tensors.cpp
-    borrowed/gguf_tensors.h)
+    borrowed/gguf_tensors.h
+    borrowed/lora_merge.cpp
+    borrowed/lora_merge.h)
 fnfl_target_flags(fnfl-borrowed)
 target_link_libraries(fnfl-borrowed PRIVATE llama ggml-base)
 # borrowed headers are third-party code here: their own warnings are not fn/'s
@@ -297,6 +324,39 @@ fnfl_target_flags(fnfl-link)
 target_link_libraries(fnfl-link PUBLIC PkgConfig::UCX Threads::Threads)
 add_dependencies(fnfl-link fnfl-check-includes)
 
+# CPU-only regression test for fn::standalone_engine defaults and fn::engine_descriptor registry
+add_executable(fnfl-engine-iface-test EXCLUDE_FROM_ALL
+    runtime/engine_iface_test.cpp)
+target_compile_features(fnfl-engine-iface-test PRIVATE cxx_std_17)
+target_include_directories(fnfl-engine-iface-test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(fnfl-engine-iface-test PRIVATE ${FNFL_WARNINGS})
+target_link_libraries(fnfl-engine-iface-test PRIVATE fnfl-engine-iface Threads::Threads)
+add_dependencies(fnfl-engine-iface-test fnfl-check-includes)
+
+# CPU regression tests for standalone sampling, penalty history and lookup drafting.
+add_executable(fnfl-host-decode-test EXCLUDE_FROM_ALL runtime/host_decode_test.cpp)
+target_compile_features(fnfl-host-decode-test PRIVATE cxx_std_17)
+target_include_directories(fnfl-host-decode-test PRIVATE "${CMAKE_SOURCE_DIR}")
+
+# CPU regression tests for W<=7 symbolic refactor drafter (fn/runtime/symbolic_draft.{h,cpp}).
+add_executable(fnfl-symbolic-draft-test EXCLUDE_FROM_ALL
+    runtime/symbolic_draft_test.cpp
+    runtime/symbolic_draft.cpp
+    runtime/symbolic_draft.h)
+target_compile_features(fnfl-symbolic-draft-test PRIVATE cxx_std_17)
+target_include_directories(fnfl-symbolic-draft-test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(fnfl-symbolic-draft-test PRIVATE ${FNFL_WARNINGS})
+add_dependencies(fnfl-symbolic-draft-test fnfl-check-includes)
+
+# Host-RAM LRU embedding cache unit test for --fnfl-vision-host (CPU-only, no CUDA/HIP)
+add_executable(fnfl-vision-cache-test EXCLUDE_FROM_ALL
+    runtime/vision_cache_test.cpp
+    runtime/vision_cache.h)
+target_compile_features(fnfl-vision-cache-test PRIVATE cxx_std_17)
+target_include_directories(fnfl-vision-cache-test PRIVATE "${CMAKE_SOURCE_DIR}")
+target_compile_options(fnfl-vision-cache-test PRIVATE ${FNFL_WARNINGS})
+add_dependencies(fnfl-vision-cache-test fnfl-check-includes)
+
 # TTTSBS: the host safety build (no CUDA, no card), outside the default build: the split's buffer lifetimes on the
 # failure paths (safety-test), the link-test's host-buffer mode and pipe-test, with the lifetime ledger and the link's
 # test hooks compiled in (FNFL_LIFETIME, FNFL_TEST_HOOKS; never in serving). FNFL_SANITIZE on its own build directory:
@@ -310,6 +370,25 @@ add_executable(fnfl-adaptive-test EXCLUDE_FROM_ALL
 target_include_directories(fnfl-adaptive-test PRIVATE "${CMAKE_SOURCE_DIR}")
 target_compile_definitions(fnfl-adaptive-test PRIVATE ${FNFL_MODEL_DEFS})
 
+# Load-time GGUF LoRA parser and merger CPU-only unit test (fn/borrowed/lora_merge.{h,cpp})
+add_executable(fnfl-lora-test EXCLUDE_FROM_ALL
+    borrowed/lora_merge_test.cpp
+)
+fnfl_target_flags(fnfl-lora-test)
+target_link_libraries(fnfl-lora-test PRIVATE fnfl-borrowed ggml-base)
+target_include_directories(fnfl-lora-test SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/ggml/include)
+add_dependencies(fnfl-lora-test fnfl-check-includes)
+
+# Native in-place BF16 PLE decode/gather/prefetch and --fnfl-ple-gguf validation CPU-only unit test
+add_executable(fnfl-ple-host-test EXCLUDE_FROM_ALL
+    runtime/ple_host_test.cpp
+    runtime/ple_host.cpp
+    runtime/ple_host.h
+)
+fnfl_target_flags(fnfl-ple-host-test)
+target_link_libraries(fnfl-ple-host-test PRIVATE fnfl-quant fnfl-borrowed fnfl-kernels-embed fnfl-gpu-rt Threads::Threads)
+add_dependencies(fnfl-ple-host-test fnfl-check-includes)
+
 add_executable(fnfl-safety EXCLUDE_FROM_ALL
     tools/fnfl_safety.cpp
     xchg/life.cpp
@@ -321,6 +400,8 @@ add_executable(fnfl-safety EXCLUDE_FROM_ALL
     runtime/pipe.cpp
     runtime/safety_test.cpp
     runtime/safety_test.h
+    runtime/cartridge_store.cpp
+    runtime/cartridge_store.h
     runtime/stage_wire.cpp
     runtime/state_blob.cpp
     runtime/state_blob.h)
@@ -448,6 +529,8 @@ add_library(fnfl-kernels-experts STATIC
     kernels/experts/experts_gu_q2_0.cu
     kernels/experts/experts_gu_q4_k.cu
     kernels/experts/experts_gu_q5_k.cu
+    kernels/experts/experts_gu_q6_k.cu
+    kernels/experts/experts_gu_iq4_xs.cu
     kernels/experts/experts_gu_body_q4_k.cu
     kernels/experts/experts_gu_body_q5_k.cu
     kernels/experts/experts_inst.h
@@ -465,13 +548,18 @@ add_library(fnfl-kernels-experts STATIC
     kernels/experts/experts_prompt_gu_iq3_s.cu
     kernels/experts/experts_prompt_gu_q4_k.cu
     kernels/experts/experts_prompt_gu_q5_k.cu
+    kernels/experts/experts_prompt_gu_q6_k.cu
     kernels/experts/experts_prompt_gu_q8_0.cu
+    kernels/experts/experts_prompt_gu_iq4_xs.cu
     kernels/experts/experts_prompt_dn_q2_0.cu
     kernels/experts/experts_prompt_dn_iq4_nl.cu
     kernels/experts/experts_prompt_dn_q5_1.cu
+    kernels/experts/experts_prompt_dn_q4_k.cu
     kernels/experts/experts_prompt_dn_q5_k.cu
     kernels/experts/experts_prompt_dn_q6_k.cu
     kernels/experts/experts_prompt_dn_q8_0.cu
+    kernels/experts/experts_prompt_dn_iq3_s.cu
+    kernels/experts/experts_prompt_dn_iq4_xs.cu
     kernels/experts/experts_share.cu
     kernels/experts/experts_share.h
     kernels/experts/experts_cpu.cpp
@@ -670,6 +758,8 @@ add_dependencies(fnfl-stamp fnfl-stamp-gen)
 # the server's adapter to the runtime (fn/fnfl.h)
 add_library(fnfl-glue STATIC
     fnfl.h
+    glue/builtin_engines.h
+    glue/builtin_engines.cpp
     glue/fnfl_glue.cpp)
 # Self-contained Qwen3.5 / Qwen3.8 dense-hybrid engine (GDN + GQA + Dense SwiGLU + bundled MTP)
 add_library(fnfl-qwen35 STATIC
@@ -682,7 +772,7 @@ add_library(fnfl-qwen35 STATIC
     qwen35/qwen35_engine.cpp)
 fnfl_target_flags(fnfl-qwen35)
 target_compile_options(fnfl-qwen35 PRIVATE ${FNFL_GPU_STRICT_FLAGS})
-target_link_libraries(fnfl-qwen35 PUBLIC fnfl-borrowed fnfl-dflash2 fnfl-grids fnfl-gpu-rt fnfl-gpu-blas)
+target_link_libraries(fnfl-qwen35 PUBLIC fnfl-engine-iface fnfl-borrowed fnfl-dflash2 fnfl-grids fnfl-gpu-rt fnfl-gpu-blas)
 add_dependencies(fnfl-qwen35 fnfl-check-includes)
 # Self-contained Qwen3.5 / Qwen3.6 MoE-hybrid engine (general.architecture "qwen35moe": GDN + FullAttn + routed MoE +
 # shared expert + optional bundled MTP / DFlash2); TP=2 or one card
@@ -753,9 +843,75 @@ target_compile_options(fnfl-inkling2 PRIVATE ${FNFL_GPU_STRICT_FLAGS})
 target_link_libraries(fnfl-inkling2 PUBLIC fnfl-borrowed fnfl-grids fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
 add_dependencies(fnfl-inkling2 fnfl-check-includes)
 
+# Self-contained Muse Glimmer 1.5 engine (general.architecture "muse-glimmer": 52L dense, 3:1 SWA-2048 NORM-RoPE /
+# Global-NoPE hybrid attention, sigmoid attn gate, dual-eps sandwich norms, native DFlash-2 up to d=15 / B=16); TP=2 or 1
+add_library(fnfl-muse-glimmer STATIC
+    muse_glimmer/muse_glimmer.h
+    muse_glimmer/muse_glimmer_types.h
+    muse_glimmer/muse_glimmer_kernels.cuh
+    muse_glimmer/muse_glimmer_kernels.cu
+    muse_glimmer/muse_glimmer_loader.cpp
+    muse_glimmer/muse_glimmer_engine.cpp)
+fnfl_target_flags(fnfl-muse-glimmer)
+target_compile_options(fnfl-muse-glimmer PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-muse-glimmer PUBLIC fnfl-borrowed fnfl-dflash2 fnfl-grids fnfl-runtime fnfl-vision-cpu fnfl-gpu-rt fnfl-gpu-blas)
+add_dependencies(fnfl-muse-glimmer fnfl-check-includes)
+
+set(FNFL_NEMOCHONK_LIBS "")
+if (CHINOOK_NEMOCHONK AND NOT FNFL_HIP)
+    set(_fnfl_sm70_archs "")
+    foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
+        if (_arch MATCHES "^70(-real|-virtual)?$")
+            list(APPEND _fnfl_sm70_archs "${_arch}")
+        endif()
+    endforeach()
+    if (_fnfl_sm70_archs)
+        message(STATUS "CHINOOK_NEMOCHONK: NemoChonk-Volta engine ON (Mistral 5 Nano, CUDA_ARCHITECTURES=${_fnfl_sm70_archs})")
+        add_library(fnfl-nemochonk STATIC
+            nemochonk/nemochonk.h
+            nemochonk/nemochonk_desc.h
+            nemochonk/nemochonk_fnfl.h
+            nemochonk/nemochonk_fnfl.cpp
+            nemochonk/nemochonk_types.h
+            nemochonk/nemochonk_kernels.cuh
+            nemochonk/nemochonk_kernels.cu
+            nemochonk/nemochonk_prefill.cuh
+            nemochonk/nemochonk_prefill.cu
+            nemochonk/nemochonk_mtp.cuh
+            nemochonk/nemochonk_mtp.cu
+            nemochonk/nemochonk_loader.cpp
+            nemochonk/nemochonk_engine.cpp)
+        fnfl_target_flags(fnfl-nemochonk)
+        set_target_properties(fnfl-nemochonk PROPERTIES CUDA_ARCHITECTURES "${_fnfl_sm70_archs}")
+        target_compile_options(fnfl-nemochonk PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+        target_link_libraries(fnfl-nemochonk PUBLIC fnfl-borrowed fnfl-runtime fnfl-gpu-rt fnfl-gpu-blas)
+        add_dependencies(fnfl-nemochonk fnfl-check-includes)
+        set(FNFL_NEMOCHONK_LIBS fnfl-nemochonk)
+
+        add_executable(fnfl-nemochonk-test EXCLUDE_FROM_ALL
+            nemochonk/nemochonk_test.cu)
+        fnfl_target_flags(fnfl-nemochonk-test)
+        set_target_properties(fnfl-nemochonk-test PROPERTIES CUDA_ARCHITECTURES "${_fnfl_sm70_archs}")
+        target_compile_options(fnfl-nemochonk-test PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+        target_link_libraries(fnfl-nemochonk-test PRIVATE fnfl-nemochonk fnfl-borrowed fnfl-gpu-rt)
+        add_dependencies(fnfl-nemochonk-test fnfl-check-includes)
+    else()
+        message(STATUS "CHINOOK_NEMOCHONK: skipped (Volta sm_70 not in CMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES})")
+    endif()
+endif()
+if (NOT FNFL_NEMOCHONK_LIBS)
+    add_library(fnfl-nemochonk-stub STATIC
+        nemochonk/nemochonk_desc.h
+        nemochonk/nemochonk_stub.cpp)
+    fnfl_target_flags(fnfl-nemochonk-stub)
+    target_link_libraries(fnfl-nemochonk-stub PUBLIC fnfl-engine-iface fnfl-borrowed)
+    add_dependencies(fnfl-nemochonk-stub fnfl-check-includes)
+    set(FNFL_NEMOCHONK_LIBS fnfl-nemochonk-stub)
+endif()
+
 fnfl_target_flags(fnfl-glue)
-target_link_libraries(fnfl-glue PUBLIC fnfl-loader fnfl-runtime fnfl-qwen35 fnfl-qwen35moe fnfl-gemma4 fnfl-glm4moe
-    fnfl-bailingmoe3 fnfl-inkling2 fnfl-borrowed fnfl-stamp)
+target_link_libraries(fnfl-glue PUBLIC fnfl-engine-iface fnfl-loader fnfl-runtime fnfl-qwen35 fnfl-qwen35moe fnfl-gemma4 fnfl-glm4moe
+    fnfl-bailingmoe3 fnfl-inkling2 fnfl-muse-glimmer ${FNFL_NEMOCHONK_LIBS} fnfl-borrowed fnfl-stamp)
 
 add_dependencies(fnfl-runtime  fnfl-check-includes)
 add_dependencies(fnfl-borrowed fnfl-check-includes)
@@ -1021,6 +1177,8 @@ add_library(fnfl-vision-cpu STATIC
     vision/host_affinity.h
     vision/host_vision.cpp
     vision/host_vision.h
+    vision/muse_vision.cpp
+    vision/muse_vision.h
     vision/host_encode.h
     vision/host_weights.cpp)
 fnfl_target_flags(fnfl-vision-cpu)
@@ -1112,3 +1270,99 @@ add_executable(fnfl-dflash2-test
 fnfl_target_flags(fnfl-dflash2-test)
 target_link_libraries(fnfl-dflash2-test PRIVATE fnfl-dflash2 fnfl-gpu-rt)
 add_dependencies(fnfl-dflash2-test fnfl-check-includes)
+
+# fn/kv/ (FWHT-rotated 4-bit / 3-bit KV + YaRN / Dynamic NTK / DCA RoPE): the substrate's gate and decode
+# microbenchmark, also driving fn/qwen35/'s opt-in attention launchers (CHINOOK_QWEN35_KV_FMT, CHINOOK_ROPE_*)
+add_executable(fnfl-kv-fwht-test EXCLUDE_FROM_ALL
+    kv/fwht.cuh
+    kv/kv_fwht_q4.cuh
+    kv/kv_fwht_ref.cpp
+    kv/kv_fwht_ref.h
+    kv/kv_fwht_test.cu
+    kv/rope_scaling.cuh)
+fnfl_target_flags(fnfl-kv-fwht-test)
+target_compile_options(fnfl-kv-fwht-test PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-kv-fwht-test PRIVATE fnfl-qwen35 fnfl-gpu-rt)
+add_dependencies(fnfl-kv-fwht-test fnfl-check-includes)
+
+# PoC Stream B: the host-backed KV tier's 1M-cell remap and block-4 clock-LRU cache (fn/kernels/qsa/kv_tier.h)
+# against a CPU model and the host history, bitwise, and its decode-trace benchmark (outside the default build)
+add_executable(fnfl-kv-tier-lru-test EXCLUDE_FROM_ALL
+    kernels/qsa/kv_tier_lru_test.cu)
+fnfl_target_flags(fnfl-kv-tier-lru-test)
+target_compile_options(fnfl-kv-tier-lru-test PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-kv-tier-lru-test PRIVATE fnfl-kernels-qsa-attn fnfl-gpu-rt)
+add_dependencies(fnfl-kv-tier-lru-test fnfl-check-includes)
+
+# Stream C PoC: copy-on-write forkable KV pool test (fn/model/kv_pool.h kv_pages refcounts on the CPU, plus a live VMM
+# handle-aliasing probe and fork / CoW-break timings on the cards). kv_pool.cpp is compiled standalone (no fn::model::model,
+# no state sizes: FNFL_KV_POOL_STANDALONE) so the test links the GPU runtime alone.
+add_executable(fnfl-cow-pool-test EXCLUDE_FROM_ALL
+    model/cow_pool_test.cpp
+    model/kv_pool.cpp
+    model/kv_pool.h)
+fnfl_target_flags(fnfl-cow-pool-test)
+target_compile_definitions(fnfl-cow-pool-test PRIVATE FNFL_KV_POOL_STANDALONE=1)
+target_link_libraries(fnfl-cow-pool-test PRIVATE fnfl-gpu-rt)
+
+# Stream C PoC: the zero-VRAM host suffix automaton drafter (fn/runtime/suffix_draft.h) and its 1M-token benchmark
+add_executable(fnfl-suffix-draft-test EXCLUDE_FROM_ALL
+    runtime/suffix_draft_test.cpp
+    runtime/suffix_draft.cpp
+    runtime/suffix_draft.h)
+target_compile_features(fnfl-suffix-draft-test PRIVATE cxx_std_17)
+target_include_directories(fnfl-suffix-draft-test PRIVATE "${PROJECT_SOURCE_DIR}")
+target_compile_options(fnfl-suffix-draft-test PRIVATE ${FNFL_WARNINGS})
+
+# PoC Stream E: non-destructive context surgery (fn/runtime/ctx_surgery.h: the span registry, the tombstone mask and
+# VMM page reclaim plan, the per-head locality classifier) and fn::qsa::select's opt-in tombstone mask on the cards
+add_executable(fnfl-ctx-surgery-test EXCLUDE_FROM_ALL
+    runtime/ctx_surgery.cpp
+    runtime/ctx_surgery.h
+    runtime/ctx_surgery_test.cpp)
+fnfl_target_flags(fnfl-ctx-surgery-test)
+target_link_libraries(fnfl-ctx-surgery-test PRIVATE fnfl-kernels-qsa fnfl-gpu-rt)
+add_dependencies(fnfl-ctx-surgery-test fnfl-check-includes)
+
+# PoC Stream F: the persistent NVMe FSB1 cartridge store (fn/runtime/cartridge_store.h) and the pre-RoPE KV chunk
+# stitcher + CacheBlend divergence scorer (fn/runtime/kv_stitch.h): store, stitch and scorer tests and their benchmarks
+# (outside the default build)
+add_executable(fnfl-cartridge-test EXCLUDE_FROM_ALL
+    runtime/cartridge_test.cpp
+    runtime/cartridge_store.cpp
+    runtime/cartridge_store.h
+    runtime/kv_stitch.cu
+    runtime/kv_stitch.h
+    runtime/state_blob.cpp
+    runtime/state_blob.h
+    kv/rope_scaling.cuh)
+fnfl_target_flags(fnfl-cartridge-test)
+target_compile_options(fnfl-cartridge-test PRIVATE ${FNFL_GPU_STRICT_FLAGS})
+target_link_libraries(fnfl-cartridge-test PRIVATE fnfl-gpu-rt)
+add_dependencies(fnfl-cartridge-test fnfl-check-includes)
+
+# Feature #13: CPU-only verification test for SYM_INT8 + Seeded 16-Subset Certified Exact QSA Rejection
+add_executable(fnfl-qsa-cert-cpu-test EXCLUDE_FROM_ALL
+    kernels/qsa/qsa_cert_cpu_test.cpp)
+fnfl_target_flags(fnfl-qsa-cert-cpu-test)
+target_link_libraries(fnfl-qsa-cert-cpu-test PRIVATE fnfl-model fnfl-kernels-qsa fnfl-gpu-rt)
+add_dependencies(fnfl-qsa-cert-cpu-test fnfl-check-includes)
+
+# CPU-only regression test for runtime --fnfl-prompt-chunk sizing and split/half clamping
+add_executable(fnfl-prompt-chunk-test EXCLUDE_FROM_ALL
+    runtime/prompt_chunk_test.cpp)
+fnfl_target_flags(fnfl-prompt-chunk-test)
+target_link_libraries(fnfl-prompt-chunk-test PRIVATE fnfl-model fnfl-gpu-rt)
+add_dependencies(fnfl-prompt-chunk-test fnfl-check-includes)
+
+# Feature #13: standalone HIP/CUDA QSA benchmark binary (--cert, --dump-file, all, acceptance)
+add_executable(fnfl-qsa-bench EXCLUDE_FROM_ALL
+    kernels/qsa/qsa_bench.cpp
+    kernels/qsa/qsa_bench.h
+    kernels/qsa/qsa_bench_main.cpp)
+fnfl_target_flags(fnfl-qsa-bench)
+if (FNFL_HIP)
+    set_target_properties(fnfl-qsa-bench PROPERTIES LINKER_LANGUAGE CXX)
+endif()
+target_link_libraries(fnfl-qsa-bench PRIVATE fnfl-kernels-qsa fnfl-quant fnfl-gpu-rt)
+add_dependencies(fnfl-qsa-bench fnfl-check-includes)

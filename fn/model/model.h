@@ -170,9 +170,19 @@ struct tensor_source {
     // model::tp); 0: the resident format's (no conversion)
     int32_t             src_blk = 0, src_bb = 0;
     src_conv            conv      = src_conv::none;
+    std::string         file_type; // original GGUF type_name (for load-time LoRA merge before src_conv)
+    // Load-time LoRA merged bytes owned by model::lora_owned (already in resident format, conv == none)
+    const uint8_t *     owned       = nullptr;
+    uint64_t            owned_bytes = 0;
     // TTTS1 (split-test, fn/loader fill_weights_synth): the tensor's whole GGUF bytes in host memory, read in place of
     // the mapping while set (no model data); null: the mapping
     const uint8_t *     synth     = nullptr;
+
+    const uint8_t * data() const {
+        if (synth != nullptr) return synth;
+        if (owned != nullptr) return owned;
+        return file != nullptr ? file->data() + offset : nullptr;
+    }
 };
 
 constexpr int64_t region_align = 256;
@@ -196,15 +206,32 @@ class model {
     int32_t vision_host_slice = 1;   // VISH: encoder blocks one host read step finishes
     int32_t vision_host_cpus = 0;    // VISH: cores the host encoder threads are confined to (0: unset)
     bool    vision_host_f16 = false; // VISH: the graphs multiply half-width weights
+    int32_t vision_host_cache_mb = 1024; // VISH: host-RAM LRU cache budget in MiB for merged image embeddings (0 off)
     // KV8 (--fnfl-kv-format q8): the target KV classes hold the 8-bit format (state_params::kv_q8), set by
     // reserve_state
     bool kv_q8 = false;
+    // Feature #13 (--fnfl-qsa-cert / CHINOOK_QSA_CERT=1): opt-in SYM_INT8 coarse summary storage allocated
+    bool qsa_cert = false;
+    // Skip loading/converting/allocating the MTP draft block (blk.<n_layer>) when MTP drafting is off
+    bool skip_draft = false;
     // TTTS1: the layers and extras this box holds (fn/model/state.h window; the loader's load_params::win), and the
     // cells a slot of the reservation (reserve_state's state_params::n_cells)
     window  win;
     int32_t n_cells = 0;
+    // Resolved prefill chunk capacity (rows) for PB1 arena, PF1 staging, and VIS1 lane 0 (set by open_model/reserve_state)
+    int32_t prompt_chunk_rows = prefill_stage_rows;
+
+    struct lora_stamp {
+        std::string path;
+        float       scale = 1.0f;
+        int64_t     size  = 0;
+        int64_t     mtime_sec  = 0;
+        int64_t     mtime_nsec = 0;
+    };
 
     std::vector<std::unique_ptr<mapped_file>> files; // target shards, then the draft file
+    std::vector<std::unique_ptr<std::vector<uint8_t>>> lora_owned; // host buffers of LoRA-merged tensors
+    std::vector<lora_stamp> lora_stamps;             // adapter metadata included in source_fingerprint()
     std::vector<tensor_source> sources;              // per tensors[] entry
     std::vector<int32_t> region_of;                  // per tensors[] entry; -1 for the host PLE table
 
@@ -227,6 +254,7 @@ class model {
     // the PLE table (host): in its mapping, or ple_owned's bytes
     const uint8_t * ple_table = nullptr;
     uint64_t ple_bytes = 0;
+    std::string ple_source_path; // file path that supplied per_layer_token_embd.weight (model shard or --fnfl-ple-gguf)
     // PN1: its pin (fn/runtime/ple_host.h ple_pin) when the residency is full, null when lazy. Held type-erased because
     // fn/model sits below fn/runtime; declared after files, so it unregisters before the mapping is unmapped.
     std::shared_ptr<void> ple_pin;

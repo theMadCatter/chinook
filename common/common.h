@@ -169,6 +169,7 @@ enum common_spec_type {
     COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE,  // standalone draft model speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_EAGLE3,  // Eagle3 speculative decoding
     COMMON_SPECULATIVE_TYPE_DRAFT_MTP,     // Multi-token prediction
+    COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH,  // DFlash-2 parallel block speculative decoding
     COMMON_SPECULATIVE_TYPE_NGRAM_SIMPLE,  // simple self-speculative decoding based on n-grams
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K,   // self-speculative decoding with n-gram keys only
     COMMON_SPECULATIVE_TYPE_NGRAM_MAP_K4V, // self-speculative decoding with n-gram keys and 4 m-gram values
@@ -280,8 +281,9 @@ struct common_params_sampling {
 
     // reasoning budget sampler parameters
     // these are populated by the server/CLI based on chat template params
-    int32_t                   reasoning_budget_tokens   = -1;  // -1 = disabled, >= 0 = token budget
-    std::vector<llama_token>  reasoning_budget_start;          // start tag token sequence
+    int32_t                   reasoning_budget_tokens   = -1;    // -1 = disabled, >= 0 = token budget
+    bool                      reasoning_loop_detect     = false; // detect stuck reasoning loops and force a clean close
+    std::vector<llama_token>  reasoning_budget_start;            // start tag token sequence
     std::vector<llama_tokens> reasoning_budget_end;            // end tag token sequences; the first tag is used as the forcing sequence
     std::vector<llama_token>  reasoning_budget_forced;         // forced sequence (message + first end tag)
     // FBH1 A2: the text fed before the forced close when the budget is spent (empty: none). Qwen's early-stop
@@ -446,11 +448,15 @@ enum common_reasoning_format {
 struct common_params_fnfl {
     std::string          draft_subset;           // empty: the engine's default
     std::string          ple_table;              // lazy or full; empty: the engine's default (lazy)
+    std::string          ple_gguf;               // optional standalone GGUF overriding per_layer_token_embd.weight
     bool                 ple_warm = true;        // STALL: --fnfl-ple-warm on|off
     int32_t              spec_d         = 2;     // SP2: the drafts a speculative step proposes, 1..4
     bool                 spec_d_explicit = false; // --fnfl-spec-d given: Chinook's autoconfig keeps spec_d
+    int32_t              spec_draft_n_max = -1;   // --spec-draft-n-max (resolved per-arch after detection)
     bool                 host_embd       = false; // --fnfl-host-embd: untied token_embd in pinned host RAM (qwen35)
     bool                 no_autoconfig   = false; // --fnfl-no-autoconfig: no auto defaults or sibling discovery
+    bool                 qsa_cert        = false; // --fnfl-qsa-cert: SYM_INT8 + seeded 16-subset certified exact QSA rejection
+    int32_t              prompt_chunk_rows = 0;   // --fnfl-prompt-chunk: prefill chunk rows (0: default, 512..8192 in 256s)
     int32_t              small_read_rows = 512;   // MUP1: beside writers a read of at most N rows runs in one step
     // APF1 (--fnfl-writer-pause-ms P, 10 .. 1,000; live through POST /props tu.writer_pause_ms): beside writers each
     // box runs read units only before the latest start that keeps every writer group's next step within P ms
@@ -461,6 +467,7 @@ struct common_params_fnfl {
     bool                 hc_packed      = false; // --fnfl-hc-packed on|off
     std::string          hc_route;               // --fnfl-hc-route peer|pull|host; empty: peer
     int32_t              lookup         = -1;    // --fnfl-lookup N (0 off); -1: unset (FNFL_LOOKUP decides)
+    bool                 symbolic_draft = false; // --fnfl-symbolic-draft (or CHINOOK_SYMBOLIC_DRAFT=1; default off)
     bool                 graph_copy_skip = false; // --fnfl-graph-copy-skip on|off
     bool                 prompt_graphs   = true;  // --fnfl-prompt-graphs on|off
     bool                 hc_up_staged    = false; // --fnfl-hc-up-staged on|off
@@ -484,6 +491,9 @@ struct common_params_fnfl {
     int32_t              vision_host_slice = 1;   // encoder blocks one host read step may finish
     int32_t              vision_host_cpus  = 0;   // cores to confine host encode to (0: wherever they land)
     bool                 vision_host_f16   = false;  // encode from the half-width weights: half the pinned set
+    int32_t              vision_host_cache_mb = 1024; // host-RAM LRU cache for merged host-vision embeddings (0 off)
+    int32_t              max_images        = 16;     // VIS1 Stage B: max images per request (1..1024, default 16)
+    int32_t              max_image_body_mb = 0;      // VIS1 Stage B: HTTP payload cap in MiB with vision (0: auto)
     int32_t              device_cap_mib  = -1;    // ME1: a ceiling on the device's whole use (-1: none)
     std::string          expert_profile;          // ME2: the expert cache's boot ranking (a STRP file)
     std::string          expert_profile_save;     // ME2: where the cache saves its learned ranking
@@ -499,7 +509,13 @@ struct common_params_fnfl {
     bool                 prompt_cache = false;
     bool                 prompt_cache_evict_only = false; // PC1: snapshot only on slot eviction, skip per-turn release dumps
     int32_t              prompt_cache_min_tokens = 0;     // PC1: skip dumping prompts shorter than N tokens (0: no floor)
-    bool                 adaptive_d        = false; // J12: adaptive spec_d (0|1): --fnfl-adaptive-d
+    std::string          prompt_cache_dir;                // --fnfl-pc-dir / CHINOOK_PC_DIR: same-host NVMe cartridge directory (empty: off)
+    int32_t              prompt_cache_disk_gb = 16;       // --fnfl-pc-disk-gb / CHINOOK_PC_DISK_GB: NVMe quota in GiB (0: unlimited)
+    bool                 adaptive_d          = false; // J12: adaptive spec_d (0|1): --fnfl-adaptive-d
+    bool                 adaptive_d_explicit = false; // --fnfl-adaptive-d given: autoconfig keeps explicit choice
+    bool                 n_parallel_auto     = false; // true when -np was auto (-1) and defaulted in server.cpp
+    bool                 deterministic       = false; // --fnfl-deterministic: GPU-only expert misses & lone joint router
+    int32_t              route_norm_k        = 0;     // --fnfl-route-norm-k: Eq. 4 token_alpha (0: off)
     int32_t              adaptive_window   = 64;    // J12: accept-rate EMA time constant, spec steps
     int32_t              adaptive_cooldown = 64;    // J12: spec steps between policy changes
     int32_t              adaptive_margin   = 50;    // J12: EV hysteresis band, per-mille
@@ -508,6 +524,12 @@ struct common_params_fnfl {
     float                dflash2_tau       = 0.0f;  // DFlash2 per-step confidence gate (>0: prob cutoff; <0: EV scale=-tau; 0: off)
     float                mtp_tau           = 0.0f;  // MTP per-step confidence gate (>0: prob cutoff; <0: EV scale=-tau; 0: off)
     int32_t              dflash2_retrieve  = 0;     // DFlash2 long-context retrieval top-K 16-token chunks (0=off, 1..32)
+    int32_t              dflash2_far_cap   = 0;     // DFlash2 far-KV capacity (0=default, >32768..1048576=hierarchical host)
+    std::string          rope_scale;                // qwen35 RoPE scaling: none|yarn|ntk|dca (empty: env/default)
+    float                rope_factor       = 0.0f;  // qwen35 RoPE extension factor (0: env/default)
+    int32_t              rope_orig_ctx     = 0;     // qwen35 RoPE pretrained context length (0: env/model)
+    int32_t              rope_dca_chunk    = 0;     // qwen35 DCA chunk size (0: env/orig_ctx)
+    int32_t              rope_dca_local    = -1;    // qwen35 DCA local window (-1: env/chunk/8)
     bool                 hybrid            = false; // keep MTP alongside DFlash2 with per-request bandit routing
     // TTTS1: the split across two boxes at layer K (0: one box), its follower's address and port, X-HELLO's commit
     // and device-code digest

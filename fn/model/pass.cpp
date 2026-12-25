@@ -1,6 +1,7 @@
 #include "fn/model/pass.h"
 
 #include "fn/kernels/embed/embed.h"
+#include "fn/kernels/experts/experts.h"
 #include "fn/kernels/gdn/gdn.h"
 #include "fn/kernels/hc/hc.h"
 #include "fn/kernels/head/head.h"
@@ -233,7 +234,14 @@ std::vector<decision_part> decision_parts(const pass_options & o) {
         v.push_back({1, fn::samp::stage::apply});
     }
     if (o.sampling != nullptr) {
-        for (fn::samp::stage st : fn::samp::stages_of(*o.sampling, false)) {
+        const std::vector<fn::samp::stage> stages = fn::samp::stages_of(*o.sampling, false);
+        // Always include stage::apply on the top-k path so a captured top-k graph serves requests both with and
+        // without penalties (apply_kernel is a 1-thread no-op when f_pen is off).
+        if (fn::samp::path_of(*o.sampling) == fn::samp::path::topk &&
+            (stages.empty() || stages.front() != fn::samp::stage::apply)) {
+            v.push_back({2, fn::samp::stage::apply});
+        }
+        for (fn::samp::stage st : stages) {
             v.push_back({2, st});
         }
     }
@@ -394,7 +402,7 @@ bool head_pair_part(pass_card * const p[2], int32_t rows, const use_counters u[2
 }
 
 bool check_options(const pass_options & o, int32_t rows, std::string & err) {
-    if (rows < 1 || rows > layer_max_rows || o.layer_lo < 0 || o.layer_hi >= fn::n_layer || o.layer_lo > o.layer_hi ||
+    if (rows < 1 || rows > std::min(layer_max_rows, fn::experts::max_rows) || o.layer_lo < 0 || o.layer_hi >= fn::n_layer || o.layer_lo > o.layer_hi ||
         o.n_records < 0 || o.n_records > pass_max_records ||
         (o.n_records > 0 && (o.records[0] == nullptr || o.records[1] == nullptr))) {
         return fail(err, "pass: rows or options out of range");
@@ -580,7 +588,7 @@ bool pass_init(model & m, int32_t card, void * stream, const fn::round::desc * h
     p.c.gsel = &p.rstate->gdn; // ME11: the GDN state's selector beside it, moved by the same commit
     // the error words: the card's exchange word, attend's and select's, EX1b's status
     const fn::qsa::attn::workspace aw = fn::qsa::attn::carve(p.c.attn_ws);
-    const fn::qsa::workspace qw = fn::qsa::carve(p.c.qsa_ws);
+    const fn::qsa::workspace qw = fn::qsa::carve(p.c.qsa_ws, p.c.qsa_ws_cells, p.c.qsa_ws_cert);
     const uint32_t * errs[] = {p.c.rings->err(card), aw.error, qw.error, p.c.ex.status};
     p.n_err = 4;
     p.err_words[0] = p.c.rings->err(card);
@@ -778,7 +786,7 @@ bool pass_lane_init(const pass_card & slot, const fn::xchg::joint_rings & jr, in
     out.c.ex.ids = ids + int64_t(u) * joint_lane_rows * fn::n_expert_used;
     out.c.ex.wts = wts + int64_t(u) * joint_lane_rows * fn::n_expert_used;
     joint_lane_ex(route, u, out.c.ex); // FMU2 (build item 1): the lane's GLU slots and meta (the status word shared)
-    joint_lane_kernel_ws(kernel_ws, u, out.c); // FMS2 (build item 3): the lane's QSA, attend and GDN workspaces
+    joint_lane_kernel_ws(kernel_ws, u, out.c, out.c.qsa_ws_cells, out.c.qsa_ws_cert); // FMS2 (build item 3): the lane's QSA, attend and GDN workspaces
     out.c.record_mixed[0] = out.c.record_mixed[1] = nullptr;
     out.c.observe = nullptr;
     fn::samp::card_view & sv = out.samp;
@@ -796,7 +804,7 @@ bool pass_lane_init(const pass_card & slot, const fn::xchg::joint_rings & jr, in
     sv.x_own = rg.slot(card, fn::xchg::msg::samp_x, 0);
     sv.x_peer = rg.slot(1 - card, fn::xchg::msg::samp_x, 0);
     const fn::qsa::attn::workspace aw = fn::qsa::attn::carve(out.c.attn_ws);
-    const fn::qsa::workspace qw = fn::qsa::carve(out.c.qsa_ws);
+    const fn::qsa::workspace qw = fn::qsa::carve(out.c.qsa_ws, out.c.qsa_ws_cells, out.c.qsa_ws_cert);
     uint32_t * const words[] = {rg.err(card), aw.error, qw.error, out.c.ex.status, jr.err(card)};
     const uint32_t * list[fn::round::max_err] = {};
     out.n_err = 5;

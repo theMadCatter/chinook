@@ -2,6 +2,7 @@
 
 #include "fn/borrowed/ggml/bridge.h"
 #include "fn/borrowed/gguf_tensors.h"
+#include "fn/borrowed/lora_merge.h"
 #include "fn/kernels/experts/experts.h"
 #include "fn/model/shapes.h"
 #include "fn/quant/decode.h"
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -76,7 +78,7 @@ slice_info info_of(const model::model & m, int32_t t, int32_t card) {
     s.blk          = src.src_blk > 0 ? src.src_blk : tp.block_elems;
     s.bb           = src.src_blk > 0 ? src.src_bb : tp.block_bytes;
     s.conv         = src.conv;
-    s.base         = src.synth != nullptr ? src.synth : src.file->data() + src.offset;
+    s.base         = src.data();
     s.row_bytes    = tp.ne[0] / s.blk * s.bb;
     s.matrix_bytes = s.row_bytes * tp.ne[1];
     s.n_matrix = tp.ne[2];
@@ -417,7 +419,8 @@ bool ex1_fmt(const char * name, experts::fmt & f) {
         {"IQ2_XXS", experts::fmt::iq2_xxs}, {"IQ2_XS", experts::fmt::iq2_xs}, {"IQ2_S", experts::fmt::iq2_s},
         {"IQ3_XXS", experts::fmt::iq3_xxs}, {"IQ3_S", experts::fmt::iq3_s},   {"Q2_0", experts::fmt::q2_0},
         {"IQ4_NL", experts::fmt::iq4_nl},   {"Q8_0", experts::fmt::q8_0},     {"Q4_K", experts::fmt::q4_k},
-        {"Q5_K", experts::fmt::q5_k},       {"Q5_1", experts::fmt::q5_1}, {"Q6_K", experts::fmt::q6_k}, // ME1 + Qwen4 UD-Q4_K_XL
+        {"Q5_K", experts::fmt::q5_k},       {"Q5_1", experts::fmt::q5_1}, {"Q6_K", experts::fmt::q6_k},
+        {"IQ4_XS", experts::fmt::iq4_xs}, // ME1 + Qwen4 UD-Q4_K_XL / UD-IQ4_XS / GSQ-RCO
     };
     for (const auto & e : table) {
         if (std::strcmp(e.first, name) == 0) {
@@ -880,7 +883,8 @@ bool plan_regions(model::model & m, std::string & err) {
             rg.cached = m.expert_cache && (rg.lay == layout::ex1_gate || rg.lay == layout::ex1_down) &&
                         model::components[m.tp(rg.members[0]).component].layer < fn::n_layer;
             rg.alias  = m.single && card == 1 && replicated(m, rg);
-            rg.absent = !holds(m.win, m.tp(rg.members[0]));
+            const bool skip_d = m.skip_draft && model::components[m.tp(rg.members[0]).component].layer == fn::n_layer;
+            rg.absent = !holds(m.win, m.tp(rg.members[0])) || skip_d;
             if (rg.cached || rg.alias || rg.absent) {
                 rg.offset = rg.alias ? m.regions[0][r].offset : -1;
                 continue;
@@ -906,13 +910,17 @@ bool draft_expert_tensor(const std::string & name) {
            name == pre + "ffn_down_exps.weight";
 }
 
-// HR3 (PR E): FNFL_DRAFT_EXPERTS_Q5K=1, read once
-static bool draft_q5k() {
-    static const bool on = [] {
-        const char * v = std::getenv("FNFL_DRAFT_EXPERTS_Q5K");
-        return v != nullptr && std::string(v) == "1";
-    }();
-    return on;
+// HR3 (PR E): FNFL_DRAFT_EXPERTS_Q5K=0|1 (default: auto-on under expert cache when n_ff_card % 256 == 0,
+// freeing ~300 MiB of VRAM for target expert-cache slots; off on resident runs unless =1)
+static bool draft_q5k(bool expert_cache) {
+    if (experts::n_ff_card % 256 != 0) {
+        return false;
+    }
+    const char * v = std::getenv("FNFL_DRAFT_EXPERTS_Q5K");
+    if (v != nullptr && *v != '\0') {
+        return std::string(v) == "1";
+    }
+    return expert_cache;
 }
 
 // ME7: a draft routed expert tensor's entry for this load. Q8_0: placement.h's, unchanged. Q2_0 (the opt-in Q2 draft:
@@ -922,10 +930,9 @@ static bool draft_q5k() {
 bool resolve_draft_expert(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std::string & err) {
     model::tensor_place & tp = m.place[size_t(t)];
     const bool q8_file = strcasecmp(g.type_name.c_str(), "Q8_0") == 0;
-    // HR3 (PR E, headroom lever, off by default): FNFL_DRAFT_EXPERTS_Q5K=1 holds the draft file's Q8_0 routed gate, up
-    // and down as Q5_K, requantized per expert at fill (convert_run q8_0_q5_k; lossy, proposals only: verify keeps
-    // the outputs)
-    const bool hr3 = q8_file && draft_q5k() && tp.ne[0] % 256 == 0;
+    // HR3 (PR E): hold the draft file's Q8_0 routed gate, up and down as Q5_K (requantized per expert at fill;
+    // lossy, proposals only: verify keeps the outputs). Auto-enabled under expert cache unless FNFL_DRAFT_EXPERTS_Q5K=0.
+    const bool hr3 = q8_file && draft_q5k(m.expert_cache) && tp.ne[0] % 256 == 0;
     if (q8_file && !hr3) {
         return true;
     }
@@ -1001,7 +1008,7 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
     src.conv                   = model::src_conv::none;
     const char * gf            = format_name(g.type_name);
     // HR3: a draft Q8_0 routed expert tensor placed Q8_0 goes on to the EX1 case (held Q5_K) when the lever is on
-    const bool hr3 = gf != nullptr && draft_q5k() && std::strcmp(gf, "Q8_0") == 0 &&
+    const bool hr3 = gf != nullptr && draft_q5k(m.expert_cache) && std::strcmp(gf, "Q8_0") == 0 &&
                      (tp.lay == layout::ex1_gate || tp.lay == layout::ex1_up || tp.lay == layout::ex1_down) &&
                      g.name.rfind("blk." + std::to_string(fn::n_layer) + ".", 0) == 0;
     if (gf != nullptr && std::strcmp(gf, tp.format) == 0 && !hr3) {
@@ -1060,17 +1067,13 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
     int32_t      rblk = g.block_elems, rbb = g.block_bytes;
     switch (tp.lay) {
         case layout::host:
-            if (q50 || q51) {
-                // ggml-org Q4_K_M (Q5_0) / Q5_K_M (Q5_1): read in place from the mapping, as stored, and decoded
-                // per row on the host (fn/runtime/ple_host.cpp read_ple_params, fn::quant decode_q5_0 /
-                // decode_q5_1). Converting it to an owned Q8_0 table cost ~20 GiB of anonymous host memory for
-                // Qwen4-35B-A3B (swappable, and not counted by the host-RAM admission)
-            } else if (bf16) {
-                // GSQ-RCO's ngram-BF16.gguf: held as Q8_0 in the owned host table (open_model own_host_table);
-                // read_ple_params reads such a file's table as Q8_0 rows to match
-                res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
+            if (q50 || q51 || bf16) {
+                // Q5_0, Q5_1 and BF16: read in place from the file mapping, as stored, and decoded per row on the
+                // host (fn/runtime/ple_host.cpp read_ple_params, fn::quant::decode_row). Keeping the table mapped in
+                // place avoids blocking load-time Q8_0 conversion and ~20 GiB of anonymous host allocation while
+                // preserving full BF16 precision (pages remain file-backed and evictable).
             } else if (!q8 && !iq4nl) {
-                return refuse("the host table takes Q8_0, IQ4_NL, Q5_0, Q5_1, or BF16 (as Q8_0)");
+                return refuse("the host table takes Q8_0, IQ4_NL, Q5_0, Q5_1, or BF16");
             }
             break;
         case layout::gguf:
@@ -1160,31 +1163,26 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = model::src_conv::bf16_q8_0;
                     break;
                 }
-                if (tp.lay != layout::ex1_down && (iq4xs || q6k) && placed_q8) {
-                    // IQ4_XS (Flash-Next Coder L47) and Q6_K (ggml-org Q6_K) routed gate/up: no gate/up codec, held
-                    // Q8_0
+                if (tp.lay != layout::ex1_down && (q6k || iq4xs) && is_draft && placed_q8) {
+                    // Draft Q6_K / IQ4_XS routed gate/up held Q8_0; target Q6_K and IQ4_XS gate/up stay native
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
                     break;
                 }
-                if (tp.lay == layout::ex1_down && q4k && !m.expert_cache && !is_draft) {
-                    // ggml-org Q4_K_M's Q4_K routed down, resident (no expert cache): held Q5_K, an exact widening
-                    // (convert_run q4_k_q5_k) at 176/144 of the bytes, which the Q5_K down codec reads
-                    // (codec_down.cuh, experts_prompt_dn_q5_k.cu). The expert cache keeps Q8_0 below: its CPU products'
-                    // down takes Q2_0, IQ4_NL, Q5_1 or Q8_0. In-file Q4_K drafts stay Q8_0 below to match gate/up
-                    res = "Q5_K", rblk = 256, rbb = 176, src.conv = model::src_conv::q4_k_q5_k;
-                    break;
-                }
-                if (tp.lay == layout::ex1_down && (q4k || iq4xs) && placed_q8) {
-                    // ggml-org Q4_K_M's Q4_K routed down (the layers llama.cpp does not raise to Q6_K): no down codec
-                    // (codec_down.cuh), held Q8_0 (the UD-Q4_K_XL profile's Q8_0 down); fill_unit converts each expert
+                const bool dn256_native = tp.lay == layout::ex1_down && experts::n_ff_card % 256 == 0 && !is_draft;
+                const bool q5k_draft_native = is_draft && q5k && experts::n_ff_card % 256 == 0;
+                if (tp.lay == layout::ex1_down && (q4k || iq4xs || q5k || q6k) && !dn256_native && !q5k_draft_native) {
+                    // 256-block routed down formats (Q4_K, IQ4_XS, Q5_K, Q6_K) stay native when n_ff_card is a
+                    // multiple of 256 (Qwen4 target, plus Q5_K draft); Flash-Next (n_ff_card = 320) and other drafts
+                    // hold them as Q8_0.
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
                     break;
                 }
-                // GSQ-RCO (placement-independent: the resident format is the conversion's, EX1 sizes follow it):
-                // IQ1_S / IQ1_M routed gate/up and down (no IQ1 codec) and IQ2 / IQ3 routed down (no IQ down codec,
-                // codec_down.cuh) held Q8_0, each expert converted by fill_unit; IQ2 / IQ3 gate/up stay native (the
-                // GSQ-RCO profile's (IQ, Q8_0, Q8_0) triples, profiles.h)
-                if (iq_q8 != model::src_conv::none && (iq1 || tp.lay == layout::ex1_down)) {
+                // GSQ-RCO / Unsloth Dynamic: IQ1_S / IQ1_M routed gate/up and down (no IQ1 codec) and IQ2 / IQ3_XXS
+                // routed down (no down codec) held Q8_0. IQ3_S routed down stays native when n_ff_card is a multiple
+                // of 256 (Qwen4); Flash-Next (n_ff_card = 320) and drafts still hold IQ3_S down as Q8_0.
+                const bool iq3s_dn_native = tp.lay == layout::ex1_down && iq_q8 == model::src_conv::iq3_s_q8_0 &&
+                                            experts::n_ff_card % 256 == 0 && !is_draft;
+                if (iq_q8 != model::src_conv::none && !iq3s_dn_native && (iq1 || tp.lay == layout::ex1_down)) {
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = iq_q8;
                     break;
                 }
@@ -1194,9 +1192,9 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
                     res = "Q8_0", rblk = 32, rbb = 34, src.conv = kq_q8;
                     break;
                 }
-                if (is_draft && q8 && draft_q5k() && tp.ne[0] % 256 == 0) {
-                    // HR3 (PR E, headroom lever, off by default): the draft's Q8_0 routed gate, up and down held Q5_K
-                    // (the UD-Q4_K_XL draft codec), requantized at fill (lossy: proposals only; verify keeps outputs)
+                if (is_draft && q8 && draft_q5k(m.expert_cache) && tp.ne[0] % 256 == 0) {
+                    // HR3 (PR E): hold the draft's Q8_0 routed gate, up and down as Q5_K (requantized at fill;
+                    // lossy: proposals only, verify keeps outputs). Auto-enabled under expert cache unless =0.
                     res = "Q5_K", rblk = 256, rbb = 176, src.conv = model::src_conv::q8_0_q5_k;
                     break;
                 }
@@ -1245,10 +1243,9 @@ bool resolve_format(model::model & m, int32_t t, const fnfl_gguf_tensor & g, std
     return true;
 }
 
-// GSQ-RCO: a BF16 PLE table converted to Q8_0 rows into the model's owned host table (m.ple_owned),
-// on up to 32 threads (the file pages read once, in order); m.ple_table and m.ple_bytes then point there. The table
-// stays correct for the lazy residency (already resident), the pin (populate and register the owned pages) and the
-// warm (populate is a no-op; the lock follows its margin rule). No-op when the table needs no conversion
+// Host PLE table conversion into m.ple_owned when a future source format requires load-time Q8_0 conversion.
+// No-op when the table needs no conversion (currently all supported formats: Q8_0, IQ4_NL, Q5_0, Q5_1, and BF16 stay
+// mapped in place).
 bool own_host_table(model::model & m, std::string & err) {
     int32_t t = -1;
     for (int32_t i = 0; i < model::n_tensors; ++i) {
@@ -1361,7 +1358,16 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     m.vision_host_slice   = p.vision_host_slice;   // VISH
     m.vision_host_cpus    = p.vision_host_cpus;    // VISH
     m.vision_host_f16     = p.vision_host_f16;     // VISH
+    m.vision_host_cache_mb = p.vision_host_cache_mb; // VISH
     m.kv_window = p.kv_window;
+    m.skip_draft = p.skip_draft;
+    if (p.prompt_chunk_rows != 0 && !model::valid_prompt_chunk_rows(p.prompt_chunk_rows)) {
+        err = "prompt chunk rows " + std::to_string(p.prompt_chunk_rows) + " outside " +
+              std::to_string(model::min_prompt_chunk_rows) + ".." + std::to_string(model::prefill_stage_rows) +
+              " in multiples of 256";
+        return false;
+    }
+    m.prompt_chunk_rows = model::resolve_prompt_chunk_rows(p.prompt_chunk_rows, m.single, m.expert_cache);
     m.win          = p.win;
     if (!m.win.valid() || (!m.win.whole() && ((m.single && !p.weights_only) || m.expert_cache || m.kv_host))) {
         err = "TTTS1: a window (layers " + std::to_string(m.win.lo) + " .. " + std::to_string(m.win.hi) +
@@ -1376,7 +1382,7 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     if (!fnfl_gguf_shard_paths(p.model_path, paths, err)) {
         return false;
     }
-    const bool has_separate_draft = !p.draft_path.empty() && p.draft_path != p.model_path;
+    const bool has_separate_draft = !p.skip_draft && !p.draft_path.empty() && p.draft_path != p.model_path;
     if (has_separate_draft) {
         paths.push_back(p.draft_path);
     }
@@ -1447,8 +1453,17 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     m.placed_card_bytes[0] = model::weight_card_bytes[0];
     m.placed_card_bytes[1] = model::weight_card_bytes[1];
     const std::string draft_prefix = "blk." + std::to_string(fn::n_layer) + ".";
+    const bool has_ple_override = !p.ple_gguf.empty();
+    std::vector<std::string> skipped_missing;
     for (const std::string & path : paths) {
         const bool draft_file = has_separate_draft && (&path == &paths.back());
+        if (has_ple_override && !draft_file && &path != &paths.front()) {
+            struct stat st = {};
+            if (stat(path.c_str(), &st) != 0 && errno == ENOENT) {
+                skipped_missing.push_back(path);
+                continue; // allow omitted PLE-only shard when --fnfl-ple-gguf supplies per_layer_token_embd.weight
+            }
+        }
         fnfl_gguf_dir dir;
         if (!fnfl_gguf_read_dir(path, dir, err)) {
             return false;
@@ -1465,9 +1480,13 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
         if (!expand_merged(dir.tensors, expanded, err)) {
             return false;
         }
+        bool used_from_file = false;
         for (const fnfl_gguf_tensor & g : expanded) {
-            if (!draft_file && has_separate_draft && g.name.rfind(draft_prefix, 0) == 0) {
-                continue; // separate draft file provides blk.N_LAYER.*
+            if ((p.skip_draft || (!draft_file && has_separate_draft)) && g.name.rfind(draft_prefix, 0) == 0) {
+                continue; // skip MTP draft block when drafting is off, or separate draft file provides blk.N_LAYER.*
+            }
+            if (has_ple_override && g.name == "per_layer_token_embd.weight") {
+                continue; // standalone --fnfl-ple-gguf supplies per_layer_token_embd.weight
             }
             const auto it = index.find(g.name);
             if (it == index.end()) {
@@ -1499,20 +1518,86 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
                 return false;
             }
             seen[it->second] = true;
+            used_from_file   = true;
             s.file = f.get();
             s.offset = g.offset;
             s.src_blk        = g.block_elems;
             s.src_bb         = g.block_bytes;
             s.row_bytes      = tp.ne[0] / g.block_elems * g.block_bytes;
+            s.file_type      = g.type_name;
             if (tp.lay == layout::host) {
-                m.ple_table = f->data() + g.offset;
-                m.ple_bytes = g.bytes;
+                m.ple_table       = f->data() + g.offset;
+                m.ple_bytes       = g.bytes;
+                m.ple_source_path = f->path();
             }
+        }
+        if (!has_ple_override || used_from_file) {
+            m.files.push_back(std::move(f));
+        }
+    }
+    if (has_ple_override) {
+        fnfl_gguf_dir dir;
+        if (!fnfl_gguf_read_dir(p.ple_gguf, dir, err)) {
+            return false;
+        }
+        auto f = std::make_unique<model::mapped_file>();
+        if (!f->open(p.ple_gguf, err)) {
+            return false;
+        }
+        if (dir.file_bytes > f->size()) {
+            err = "'" + p.ple_gguf + "' is shorter than its tensor directory";
+            return false;
+        }
+        const auto it_ple = index.find("per_layer_token_embd.weight");
+        if (it_ple == index.end()) {
+            err = "per_layer_token_embd.weight has no placement";
+            return false;
+        }
+        bool found_ple = false;
+        for (const fnfl_gguf_tensor & g : dir.tensors) {
+            if (g.name != "per_layer_token_embd.weight") {
+                continue;
+            }
+            if (found_ple) {
+                err = "GGUF tensor 'per_layer_token_embd.weight' appears twice in '" + p.ple_gguf + "'";
+                return false;
+            }
+            if (!resolve_format(m, it_ple->second, g, err)) {
+                return false;
+            }
+            const model::tensor_place & tp   = m.tp(it_ple->second);
+            model::tensor_source &      s    = m.sources[it_ple->second];
+            const bool                  conv = s.conv != model::src_conv::none;
+            if ((!conv && (strcasecmp(g.type_name.c_str(), tp.format) != 0 || g.block_elems != tp.block_elems ||
+                           g.block_bytes != tp.block_bytes)) ||
+                g.ne[0] != tp.ne[0] || g.ne[1] != tp.ne[1] || g.ne[2] != tp.ne[2] || g.ne[3] != 1 ||
+                (int64_t) g.bytes != tp.stored_bytes) {
+                err = "GGUF tensor '" + g.name + "' (" + g.type_name + ") in --fnfl-ple-gguf '" + p.ple_gguf +
+                      "' does not match its placement";
+                return false;
+            }
+            seen[it_ple->second] = true;
+            s.file               = f.get();
+            s.offset             = g.offset;
+            s.src_blk            = g.block_elems;
+            s.src_bb             = g.block_bytes;
+            s.row_bytes          = tp.ne[0] / g.block_elems * g.block_bytes;
+            s.file_type          = g.type_name;
+            m.ple_table          = f->data() + g.offset;
+            m.ple_bytes          = g.bytes;
+            m.ple_source_path    = f->path();
+            found_ple            = true;
+        }
+        if (!found_ple) {
+            err = "GGUF file '" + p.ple_gguf + "' (--fnfl-ple-gguf) does not contain per_layer_token_embd.weight";
+            return false;
         }
         m.files.push_back(std::move(f));
     }
     // ME7: the draft's routed gate, up and down in one format: Q8_0, Q2_0, or Q5_K (Qwen4 UD-Q4_K_XL); a mix is refused
-    {
+    if (m.skip_draft) {
+        m.draft_expert_format = "none";
+    } else {
         int32_t n_q8 = 0, n_q2 = 0, n_q5k = 0, n_seen = 0;
         std::string seen_fmts;
         for (int32_t t2 = 0; t2 < model::n_tensors; ++t2) {
@@ -1532,8 +1617,21 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
         m.draft_expert_format = n_q2 == 3 ? "Q2_0" : n_q5k == 3 ? "Q5_K" : "Q8_0";
     }
     for (int32_t t2 = 0; t2 < model::n_tensors; ++t2) {
+        if (m.skip_draft && model::components[model::tensors[t2].component].layer == fn::n_layer) {
+            continue;
+        }
         if (!seen[t2]) {
             err = std::string("placed tensor '") + model::tensors[t2].name + "' is in no file";
+            if (!skipped_missing.empty()) {
+                err += " (missing shard";
+                if (skipped_missing.size() > 1) err += "s";
+                err += ": ";
+                for (size_t i = 0; i < skipped_missing.size(); ++i) {
+                    if (i > 0) err += ", ";
+                    err += "'" + skipped_missing[i] + "'";
+                }
+                err += "; --fnfl-ple-gguf only replaces per_layer_token_embd.weight)";
+            }
             return false;
         }
         if (!check_shapes(m, t2, err)) {
@@ -1542,6 +1640,85 @@ bool open_model(const load_params & p, model::model & m, load_times & t, std::st
     }
     if (!check_hc_formats(m, err) || !own_host_table(m, err)) {
         return false;
+    }
+    if (!p.lora_adapters.empty()) {
+        const auto lora_t0 = clock_type::now();
+        fnfl_lora_set loras;
+        if (!loras.open(p.lora_adapters, fn::arch, err)) {
+            return false;
+        }
+        // Map merged GGUF tensor names (matching expand_merged) to the split placement names
+        const int64_t qkv_rows  = 2 * int64_t(model::gdn_conv_channels_card);
+        const int64_t gate_rows = 2 * int64_t(model::gdn_heads_card) * model::gdn_head_dim;
+        for (int32_t il = 0; il <= fn::n_layer; ++il) {
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+            if (!loras.split_target_rows(pfx + "hc_attn_down_inject.weight", pfx + "hc_attn_down.weight",
+                                         fn::n_hc_lowrank, pfx + "hc_attn_inject.weight", fn::n_hc, err) ||
+                !loras.split_target_rows(pfx + "hc_ffn_down_inject.weight", pfx + "hc_ffn_down.weight",
+                                         fn::n_hc_lowrank, pfx + "hc_ffn_inject.weight", fn::n_hc, err) ||
+                !loras.split_target_rows(pfx + "attn_qkv_gate.weight", pfx + "attn_qkv.weight", qkv_rows,
+                                         pfx + "attn_gate.weight", gate_rows, err) ||
+                !loras.split_target_rows(pfx + "ssm_beta_alpha.weight", pfx + "ssm_beta.weight", fn::ssm_dt_rank,
+                                         pfx + "ssm_alpha.weight", fn::ssm_dt_rank, err)) {
+                return false;
+            }
+        }
+        size_t n_merged = 0;
+        for (int32_t t2 = 0; t2 < model::n_tensors; ++t2) {
+            const model::tensor_place & tp = m.tp(t2);
+            if (!loras.has_target(tp.name)) {
+                continue;
+            }
+            if (m.skip_draft && model::components[model::tensors[t2].component].layer == fn::n_layer) {
+                err = std::string("LoRA targets MTP draft tensor '") + tp.name +
+                      "' while MTP drafting is disabled (--spec-type none / --fnfl-spec-d 0)";
+                return false;
+            }
+            if (tp.lay == layout::host) {
+                err = std::string("LoRA on host PLE table '") + tp.name + "' is not supported";
+                return false;
+            }
+            model::tensor_source & s = m.sources[size_t(t2)];
+            if (s.file == nullptr) {
+                err = std::string("LoRA target '") + tp.name + "' has no mapped base tensor";
+                return false;
+            }
+            // Merge directly from file_type -> F32 + delta -> resident tp.format (single quant pass, avoids f32_bf16 exactness check)
+            auto buf = std::make_unique<std::vector<uint8_t>>();
+            if (!loras.merge_tensor(tp.name, s.file->data() + s.offset, s.file_type, tp.format, tp.ne[0], tp.ne[1],
+                                    tp.ne[2], *buf, err)) {
+                return false;
+            }
+            s.owned       = buf->data();
+            s.owned_bytes = buf->size();
+            s.conv        = model::src_conv::none;
+            s.src_blk     = tp.block_elems;
+            s.src_bb      = tp.block_bytes;
+            s.row_bytes   = tp.ne[0] / tp.block_elems * tp.block_bytes;
+            m.place[size_t(t2)].stored_bytes = static_cast<int64_t>(s.owned_bytes);
+            m.lora_owned.push_back(std::move(buf));
+            ++n_merged;
+        }
+        if (!loras.verify_all_consumed(err)) {
+            return false;
+        }
+        m.lora_stamps.clear();
+        m.lora_stamps.reserve(p.lora_adapters.size());
+        for (const auto & la : p.lora_adapters) {
+            model::model::lora_stamp ls;
+            ls.path  = la.path;
+            ls.scale = la.scale;
+            struct stat st = {};
+            if (stat(la.path.c_str(), &st) == 0) {
+                ls.size       = (int64_t) st.st_size;
+                ls.mtime_sec  = (int64_t) st.st_mtim.tv_sec;
+                ls.mtime_nsec = (int64_t) st.st_mtim.tv_nsec;
+            }
+            m.lora_stamps.push_back(std::move(ls));
+        }
+        fprintf(stderr, "FNFL: LoRA merged %zu tensor(s) in %.2f s (%s)\n", n_merged, seconds_since(lora_t0),
+                loras.summary().c_str());
+        fflush(stderr);
     }
     const int64_t kern = fnfl_gguf_read_int(paths[0], std::string(fn::arch) + ".ple.conv_kernel");
     const int64_t ngram = fnfl_gguf_read_int(paths[0], std::string(fn::arch) + ".ple.ngram_size");
@@ -1610,7 +1787,7 @@ bool native_expert_layer(const model::model & m, const expert_layer & l, experts
     int64_t row[3] = {0, 0, 0}, mat[3] = {0, 0, 0};
     for (int32_t i = 0; i < 3; ++i) {
         const int32_t t = model::model::find((pre + names[i]).c_str());
-        if (t < 0 || size_t(t) >= m.sources.size() || m.sources[size_t(t)].file == nullptr) {
+        if (t < 0 || size_t(t) >= m.sources.size() || m.sources[size_t(t)].data() == nullptr) {
             err = pre + names[i] + ": not placed or not mapped (native expert views)";
             return false;
         }
@@ -1625,6 +1802,11 @@ bool native_expert_layer(const model::model & m, const expert_layer & l, experts
             err = pre + names[i] + ": not the EX1 shape or the layer's format (native expert views)";
             return false;
         }
+        if (src.conv != model::src_conv::none) {
+            // Converted at load (e.g. Q4_K->Q5_K, IQ4_XS/Q6_K/IQ*->Q8_0): the file holds the source format, so leave
+            // this native pointer null and let the CPU pool read from the converted packed backing
+            continue;
+        }
         row[i] = tp.ne[0] / tp.block_elems * tp.block_bytes;
         mat[i] = row[i] * tp.ne[1];
         const int64_t want = down ? experts::cpu::dn_row_bytes(f) : experts::cpu::gu_row_bytes(f);
@@ -1633,14 +1815,24 @@ bool native_expert_layer(const model::model & m, const expert_layer & l, experts
                   std::to_string(want);
             return false;
         }
-        // every expert's bytes inside the mapping
-        if (!experts::cpu::native_fits(uint64_t(src.offset), uint64_t(src.file->size()), mat[i], fn::n_expert)) {
+        // every expert's bytes inside the mapping or LoRA-merged host buffer
+        if (src.owned != nullptr) {
+            if (uint64_t(mat[i]) * uint64_t(fn::n_expert) > src.owned_bytes) {
+                err = pre + names[i] + ": its " + std::to_string(fn::n_expert) + " experts run past the merged buffer";
+                return false;
+            }
+        } else if (!experts::cpu::native_fits(uint64_t(src.offset), uint64_t(src.file->size()), mat[i], fn::n_expert)) {
             err = pre + names[i] + ": its " + std::to_string(fn::n_expert) + " experts run past the end of " + src.file->path();
             return false;
         }
-        base[i] = src.file->data() + src.offset;
+        base[i] = src.data();
     }
-    if (row[0] != row[1] || mat[0] != mat[1]) {
+    if ((base[0] == nullptr) != (base[1] == nullptr)) {
+        base[0] = base[1] = nullptr;
+        row[0] = row[1] = 0;
+        mat[0] = mat[1] = 0;
+    }
+    if (base[0] != nullptr && (row[0] != row[1] || mat[0] != mat[1])) {
         err = pre + ": gate and up rows differ (native expert views)";
         return false;
     }
@@ -1654,7 +1846,47 @@ bool native_expert_layer(const model::model & m, const expert_layer & l, experts
     return true;
 }
 
+namespace {
+
+const char * src_conv_label(model::src_conv c) {
+    switch (c) {
+        case model::src_conv::none:         return nullptr;
+        case model::src_conv::f32_bf16:     return "F32 -> BF16";
+        case model::src_conv::bf16_q8_0:    return "BF16 -> Q8_0";
+        case model::src_conv::q8_bf16:      return "Q8_0 -> BF16";
+        case model::src_conv::q5_k_q8_0:    return "Q5_K -> Q8_0";
+        case model::src_conv::q4_k_q8_0:    return "Q4_K -> Q8_0";
+        case model::src_conv::q6_k_q8_0:    return "Q6_K -> Q8_0";
+        case model::src_conv::iq4_xs_q8_0:  return "IQ4_XS -> Q8_0";
+        case model::src_conv::bf16_f32:     return "BF16 -> F32";
+        case model::src_conv::q5_0_q8_0:    return "Q5_0 -> Q8_0";
+        case model::src_conv::q5_1_q8_0:    return "Q5_1 -> Q8_0";
+        case model::src_conv::q4_k_bf16:    return "Q4_K -> BF16";
+        case model::src_conv::q5_k_bf16:    return "Q5_K -> BF16";
+        case model::src_conv::q6_k_bf16:    return "Q6_K -> BF16";
+        case model::src_conv::iq1_s_q8_0:   return "IQ1_S -> Q8_0";
+        case model::src_conv::iq1_m_q8_0:   return "IQ1_M -> Q8_0";
+        case model::src_conv::iq2_xxs_q8_0: return "IQ2_XXS -> Q8_0";
+        case model::src_conv::iq2_xs_q8_0:  return "IQ2_XS -> Q8_0";
+        case model::src_conv::iq2_s_q8_0:   return "IQ2_S -> Q8_0";
+        case model::src_conv::iq3_xxs_q8_0: return "IQ3_XXS -> Q8_0";
+        case model::src_conv::iq3_s_q8_0:   return "IQ3_S -> Q8_0";
+        case model::src_conv::q4_k_q5_k:    return "Q4_K -> Q5_K";
+        case model::src_conv::q8_0_q5_k:    return "Q8_0 -> Q5_K";
+    }
+    return nullptr;
+}
+
+} // namespace
+
 std::string draft_expert_line(const model::model & m) {
+    if (m.skip_draft) {
+        char b[256];
+        std::snprintf(b, sizeof(b),
+                      "MTP draft weights: skipped (drafting off); device weights %.3f / %.3f GiB a card",
+                      double(m.weight_alloc[0]) / 1073741824.0, double(m.weight_alloc[1]) / 1073741824.0);
+        return b;
+    }
     int64_t now[2] = {0, 0}, q8[2] = {0, 0};
     for (int32_t t = 0; t < model::n_tensors; ++t) {
         if (draft_expert_tensor(model::tensors[t].name)) {
@@ -1664,16 +1896,86 @@ std::string draft_expert_line(const model::model & m) {
             }
         }
     }
+    model::src_conv draft_conv = model::src_conv::none;
+    bool            mixed_conv = false;
+    for (int32_t t = 0; t < model::n_tensors; ++t) {
+        if (!draft_expert_tensor(model::tensors[t].name)) {
+            continue;
+        }
+        const model::src_conv c = m.sources[size_t(t)].conv;
+        if (c != model::src_conv::none) {
+            if (draft_conv == model::src_conv::none) {
+                draft_conv = c;
+            } else if (draft_conv != c) {
+                mixed_conv = true;
+            }
+        }
+    }
+    std::string note;
+    if (std::strcmp(m.draft_expert_format, "Q2_0") == 0) {
+        note = "the draft file's; ME7's opt-in";
+    } else if (draft_conv == model::src_conv::q8_0_q5_k) {
+        note = m.expert_cache ? "Q8_0 -> Q5_K auto for expert cache" : "Q8_0 -> Q5_K via FNFL_DRAFT_EXPERTS_Q5K=1";
+    } else if (draft_conv != model::src_conv::none) {
+        const char * lbl = src_conv_label(draft_conv);
+        note             = mixed_conv || lbl == nullptr ? "converted at load" : std::string(lbl) + " at load";
+    } else {
+        note = "the draft file's";
+    }
     const double mib = 1048576.0;
     char b[512];
     std::snprintf(b, sizeof(b),
-                  "MTP draft routed experts: %s (the draft file's%s); packed %.1f / %.1f MiB on cards 0 / 1 (Q8_0: "
+                  "MTP draft routed experts: %s (%s); packed %.1f / %.1f MiB on cards 0 / 1 (Q8_0: "
                   "%.1f / %.1f MiB, %+.1f MiB a card); weights %.3f / %.3f GiB a card",
-                  m.draft_expert_format, std::strcmp(m.draft_expert_format, "Q2_0") == 0 ? "; ME7's opt-in" : "",
+                  m.draft_expert_format, note.c_str(),
                   double(now[0]) / mib, double(now[1]) / mib, double(q8[0]) / mib, double(q8[1]) / mib,
                   double(now[0] - q8[0]) / mib, double(m.weight_bytes[0]) / 1073741824.0,
                   double(m.weight_bytes[1]) / 1073741824.0);
     return b;
+}
+
+std::vector<std::string> conversion_lines(const model::model & m) {
+    constexpr size_t n_conv = size_t(model::src_conv::q8_0_q5_k) + 1;
+    int32_t          tgt_cnt[n_conv] = {};
+    int32_t          drf_cnt[n_conv] = {};
+    const std::string draft_pfx      = "blk." + std::to_string(fn::n_layer) + ".";
+    for (int32_t t = 0; t < model::n_tensors; ++t) {
+        if (m.tp(t).lay == model::layout::host) {
+            continue; // host PLE table logs its own conversion line via ple_table_lines()
+        }
+        const model::src_conv c = m.sources[size_t(t)].conv;
+        if (c == model::src_conv::none || size_t(c) >= n_conv) {
+            continue;
+        }
+        const char * name = model::tensors[t].name;
+        const bool   is_d = std::strncmp(name, draft_pfx.c_str(), draft_pfx.size()) == 0;
+        (is_d ? drf_cnt : tgt_cnt)[size_t(c)] += 1;
+    }
+    auto format_group = [&](const std::string & tag, const int32_t * cnt) -> std::string {
+        std::string items;
+        for (size_t i = 1; i < n_conv; ++i) {
+            if (cnt[i] <= 0) {
+                continue;
+            }
+            const char * lbl = src_conv_label(static_cast<model::src_conv>(i));
+            if (lbl == nullptr) {
+                continue;
+            }
+            if (!items.empty()) {
+                items += ", ";
+            }
+            items += std::string(lbl) + " (" + std::to_string(cnt[i]) + (cnt[i] == 1 ? " tensor)" : " tensors)");
+        }
+        return items.empty() ? std::string() : ("load conversions (" + tag + "): " + items);
+    };
+    std::vector<std::string> out;
+    if (std::string l = format_group("target", tgt_cnt); !l.empty()) {
+        out.push_back(std::move(l));
+    }
+    if (std::string l = format_group("draft blk." + std::to_string(fn::n_layer), drf_cnt); !l.empty()) {
+        out.push_back(std::move(l));
+    }
+    return out;
 }
 
 namespace {
@@ -1719,22 +2021,38 @@ std::string router_f16_line(const model::model & m) {
     for (int32_t t = 0; t < model::n_tensors; ++t) {
         const model::tensor_place & p = m.tp(t);
         if (!router_tensor(p.name) || std::strcmp(p.format, "BF16") != 0 || size_t(t) >= m.sources.size() ||
-            m.sources[size_t(t)].file == nullptr) {
+            m.sources[size_t(t)].data() == nullptr) {
             continue;
         }
         const model::tensor_source & s = m.sources[size_t(t)];
-        const uint8_t * b = s.file->data() + s.offset;
-        // TTTS2: an F32 router narrowed to BF16 (f32_bf16) reads each value's high half
-        const bool                   wide = s.conv == model::src_conv::f32_bf16;
-        const int64_t                n    = p.stored_bytes / (wide ? 4 : 2);
-        for (int64_t i = 0; i < n; ++i) {
-            uint16_t v;
-            std::memcpy(&v, b + (wide ? 4 * i + 2 : 2 * i), 2);
-            const int32_t c = f16_inexact(v);
-            below += c == 1 ? 1 : 0;
-            beyond += c == 2 ? 1 : 0;
+        const uint8_t * b = s.data();
+        // TTTS2: F32->BF16 reads each value's high half; quantized routers convert via convert_run()
+        if (s.conv == model::src_conv::none || s.conv == model::src_conv::f32_bf16) {
+            const bool    wide = s.conv == model::src_conv::f32_bf16;
+            const int64_t n    = p.stored_bytes / (wide ? 4 : 2);
+            for (int64_t i = 0; i < n; ++i) {
+                uint16_t v;
+                std::memcpy(&v, b + (wide ? 4 * i + 2 : 2 * i), 2);
+                const int32_t c = f16_inexact(v);
+                below += c == 1 ? 1 : 0;
+                beyond += c == 2 ? 1 : 0;
+            }
+            total += n;
+        } else {
+            const int64_t n = p.ne[0] * p.ne[1];
+            std::vector<uint8_t> conv(size_t(n) * 2);
+            const int64_t out_b = convert_run(s.conv, b, p.stored_bytes, conv.data());
+            if (out_b == n * 2) {
+                for (int64_t i = 0; i < n; ++i) {
+                    uint16_t v;
+                    std::memcpy(&v, conv.data() + 2 * i, 2);
+                    const int32_t c = f16_inexact(v);
+                    below += c == 1 ? 1 : 0;
+                    beyond += c == 2 ? 1 : 0;
+                }
+                total += n;
+            }
         }
-        total += n;
         ++ts;
     }
     char out[256];
@@ -1982,6 +2300,7 @@ bool hash_gguf_slices(const model::model & m, int32_t threads, std::vector<card_
         return m.tp(a.first).card[a.second].bytes > m.tp(b.first).card[b.second].bytes;
     });
     std::atomic<size_t> next{0};
+    std::atomic<bool>   failed{false};
     const auto worker = [&]() {
         for (size_t j; (j = next.fetch_add(1)) < jobs.size();) {
             const slice_info s = info_of(m, jobs[j].first, jobs[j].second);
@@ -1994,7 +2313,11 @@ bool hash_gguf_slices(const model::model & m, int32_t threads, std::vector<card_
                 }
                 conv.resize(size_t(len) * 6);  // the largest growth: IQ1_S to Q8_0, 50 to 272 bytes
                 const int64_t n = convert_run(s.conv, p, len, conv.data());
-                h.update(conv.data(), size_t(std::max<int64_t>(n, 0)));
+                if (n < 0) {
+                    failed.store(true);
+                    return;
+                }
+                h.update(conv.data(), size_t(n));
             });
             out[jobs[j].first][jobs[j].second] = h.finish();
         }
@@ -2007,7 +2330,7 @@ bool hash_gguf_slices(const model::model & m, int32_t threads, std::vector<card_
         th.join();
     }
     seconds = seconds_since(t0);
-    return true;
+    return !failed.load();
 }
 
 std::string source_fingerprint(const model::model & m) {
@@ -2034,6 +2357,12 @@ std::string source_fingerprint(const model::model & m) {
         stat(f->path().c_str(), &st);
         const int64_t id[3] = {(int64_t)st.st_size, (int64_t)st.st_mtim.tv_sec, (int64_t)st.st_mtim.tv_nsec};
         h.update(f->path().c_str(), f->path().size() + 1);
+        h.update(id, sizeof(id));
+    }
+    for (const auto & ls : m.lora_stamps) {
+        const int64_t id[3] = {ls.size, ls.mtime_sec, ls.mtime_nsec};
+        h.update(ls.path.c_str(), ls.path.size() + 1);
+        h.update(&ls.scale, sizeof(ls.scale));
         h.update(id, sizeof(id));
     }
     return hex(h.finish());
@@ -2136,13 +2465,15 @@ using perm_map = std::map<std::tuple<int32_t, bool, int64_t>, ex1_perm>;
 // the pack permutations, one per (format, gate/up or down, GGUF row bytes)
 bool build_perms(const model::model & m, perm_map & perms, std::string & err) {
     for (const model::region_place & rg : m.regions[0]) {
-        if (rg.bytes == 0 || (rg.lay != layout::ex1_gate && rg.lay != layout::ex1_down)) {
+        if (rg.bytes == 0 || rg.cached || rg.absent || (rg.lay != layout::ex1_gate && rg.lay != layout::ex1_down)) {
             continue;
         }
+        const model::tensor_place & tp = m.tp(rg.members[0]);
         experts::fmt f{};
-        ex1_fmt(m.tp(rg.members[0]).format, f);
+        ex1_fmt(tp.format, f);
         const bool gu = rg.lay == layout::ex1_gate;
-        const auto key = std::make_tuple((int32_t)f, gu, m.sources[rg.members[0]].row_bytes);
+        const int64_t grb = tp.ne[0] / tp.block_elems * tp.block_bytes;
+        const auto key = std::make_tuple((int32_t)f, gu, grb);
         if (perms.count(key) == 0 && !derive_perm(f, gu, std::get<2>(key), perms[key], err)) {
             return false;
         }

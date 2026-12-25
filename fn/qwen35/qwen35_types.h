@@ -8,6 +8,8 @@
 #include <string>
 #include <vector>
 
+struct fnfl_lora_adapter;
+
 namespace fn::qwen35 {
 
 enum class qfmt : int32_t {
@@ -364,7 +366,7 @@ struct card_ctx {
     float *    x_norm     = nullptr; // [max_rows, D] normalized hidden state
     float *    h_nextn    = nullptr; // [k_max_verify, D] saved target post-output_norm hidden state for MTP
     float *    mtp_x      = nullptr; // [k_max_verify, D] MTP residual stream (rows > 0 only for batched KV catch-up)
-    float *    mtp_eh     = nullptr; // [k_max_verify, 2*D] concatenated [e_norm | h_norm]
+    float *    mtp_eh     = nullptr; // [max_rows, 2*D] concatenated [e_norm | h_norm]
     float *    q_full     = nullptr; // [max_rows, n_head_card * 2 * head_dim]
     float *    q_buf      = nullptr; // [max_rows, n_head_card * head_dim]
     float *    gate_buf   = nullptr; // [max_rows, n_head_card * head_dim]
@@ -385,8 +387,9 @@ struct card_ctx {
     float *    gdn_prefill_ws = nullptr; // Preallocated GDN prefill workspace (conv_out + chunked WY items)
 
     // Device-side decode step metadata (so decode/verify graphs can be replayed with ZERO graph recaptures!)
-    int32_t * d_tokens    = nullptr; // [k_max_verify] input token IDs
-    int32_t * d_pos       = nullptr; // [1] starting position for this decode/verify step
+    int32_t * d_tokens      = nullptr; // [k_max_verify] input token IDs
+    int32_t * d_prefill_tok = nullptr; // [k_prefill_chunk + 1] preallocated prefill token IDs
+    int32_t * d_pos         = nullptr; // [1] starting position for this decode/verify step
     int32_t * d_mtp_pos   = nullptr; // [1] starting position for MTP draft step
     int32_t * d_n_accept  = nullptr; // [1] accepted token count for gdn_commit
     int32_t * d_argmax_id = nullptr; // [k_max_verify] local best token ID per row
@@ -410,19 +413,26 @@ struct card_ctx {
     void * mtp_exec                = nullptr;
 };
 
+namespace kern {
+struct attn_cli_overrides;
+}
+
 // Loader entry point (implemented in qwen35_loader.cpp)
 bool load_weights(const std::string & model_path,
                   const std::string & draft_subset_path,
                   int32_t n_cards,
                   const int32_t * devices,
                   int32_t n_ctx,
+                  bool load_mtp,
                   bool host_embd_req,
                   hparams & hp,
                   host_embd_table & host_embd,
                   std::vector<card_ctx> & cards,
                   uint64_t & total_params,
                   uint64_t & total_file_bytes,
-                  std::string & err);
+                  std::string & err,
+                  const kern::attn_cli_overrides * attn_cli = nullptr,
+                  const std::vector<fnfl_lora_adapter> * lora_adapters = nullptr);
 
 void free_card(card_ctx & c);
 

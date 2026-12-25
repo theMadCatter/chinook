@@ -114,7 +114,8 @@ constexpr struct {
     { "Q4_K",    fn::experts::fmt::q4_k    },
     { "Q5_K",    fn::experts::fmt::q5_k    }, // TTTS2: UD-Q4_K_XL
     { "Q5_1",    fn::experts::fmt::q5_1    },
-    { "Q6_K",    fn::experts::fmt::q6_k    }
+    { "Q6_K",    fn::experts::fmt::q6_k    },
+    { "IQ4_XS",  fn::experts::fmt::iq4_xs  }
 };
 
 bool expert_fmt(const char * f, int32_t & out) {
@@ -637,6 +638,7 @@ bool qsa_body(card_ctx & c, const layer_weights & w, const layer_state & st, int
         ua.rope_off  = c.pos_off;  // MUP1 piece 5
         ua.rows = rows;
         ua.max_cells = st.n_cells;
+        ua.coarse = st.idx_coarse; // Feature #13 (null when cert OFF)
         if (c.kv != nullptr) { // ME6: the host-backed tier's key window (kv_tier.h)
             ua.keys = c.kv->keys(r, st.kv_attn);
             ua.shift = c.kv->shift(r);
@@ -645,6 +647,10 @@ bool qsa_body(card_ctx & c, const layer_weights & w, const layer_state & st, int
             return fail(err, "summary_update");
         }
         note(c, "qsa.summary");
+        if (fn::qsa::dump_enabled() && w.layer == fn::qsa::dump_target_layer()) {
+            (void)fn::qsa::dump_capture(w.layer, rows, c.n_before, c.pos_off, st.idx_summaries, ws.iq, w.idx_q_norm,
+                                        fn::qsa::model_rope(), c.stream);
+        }
         fn::qsa::select_args sa;
         sa.summaries = st.idx_summaries;
         sa.q = ws.iq;
@@ -653,9 +659,10 @@ bool qsa_body(card_ctx & c, const layer_weights & w, const layer_state & st, int
         sa.rope_off  = c.pos_off;
         sa.max_cells = st.n_cells;
         sa.rope = fn::qsa::model_rope();
-        sa.ws = fn::qsa::carve(c.qsa_ws);
+        sa.ws = fn::qsa::carve(c.qsa_ws, c.qsa_ws_cells, c.qsa_ws_cert);
         sa.body = ws.sel_body;
         sa.offsets = ws.sel_off;
+        sa.coarse = st.idx_coarse; // Feature #13 (null when cert OFF)
         if (!fn::qsa::select(rows, sa, c.stream)) {
             return fail(err, "qsa select");
         }
@@ -1349,6 +1356,12 @@ bool resolve_state(const model & m, int32_t layer, int32_t card, layer_state & o
                                                                                 : "target index keys and summaries";
         out.idx_keys = reinterpret_cast<uint16_t *>(part(kcls, L + " keys"));
         out.idx_summaries = reinterpret_cast<float *>(part("target index keys and summaries", L + " summaries"));
+        if (const reserved_class * cc = m.state_class("target index coarse (QSA_CERT)")) {
+            const int32_t pc = find_part(cc, L + " coarse");
+            if (pc >= 0) {
+                out.idx_coarse = cc->part_ptr(pc, card);
+            }
+        }
         return out.idx_keys != nullptr && out.idx_summaries != nullptr;
     }
     return true;
@@ -1676,6 +1689,8 @@ bool resolve_card(const model & m, int32_t card, void * stream, card_ctx & out, 
     out.ex.status =
         reinterpret_cast<uint32_t *>(ex + off[7]); // off[6]: the kernels' out, unused (the X-F partial is ours)
     out.qsa_ws = ws->part_ptr(p_qsa, card);
+    out.qsa_ws_cells = m.n_cells > 0 ? m.n_cells : fn::qsa::max_cells;
+    out.qsa_ws_cert = m.qsa_cert;
     out.qsa_io = ws->part_ptr(p_io, card);
     out.grids = ws->part_ptr(p_grid, card);
     out.dense_work = ws->part_ptr(p_dw, card);
@@ -1781,7 +1796,7 @@ void advance(use_counters & u, const layer_weights & w, int32_t sub) {
 }
 
 bool check_step(const card_ctx & c, const layer_weights & w, const layer_state & st, int32_t rows, std::string & err) {
-    if (rows < 1 || rows > layer_max_rows || c.n_before == nullptr || c.pos == nullptr ||
+    if (rows < 1 || rows > std::min(layer_max_rows, fn::experts::max_rows) || c.n_before == nullptr || c.pos == nullptr ||
         (w.gdn && (c.cur == nullptr || c.gsel == nullptr)) || (!w.gdn && st.n_cells < rows)) {
         return fail(err, "rows out of range, or no device depth, positions, committed slot or GDN selector");
     }
@@ -2067,6 +2082,7 @@ bool qsa_joint(joint_lanes & j, const layer_weights & w, const layer_state * con
             ua[k].rope_off         = c.pos_off;  // MUP1 piece 5
             ua[k].rows             = j.rows;
             ua[k].max_cells = sk.n_cells;
+            ua[k].coarse = sk.idx_coarse;
             sa[k].summaries = sk.idx_summaries;
             sa[k].q = c.ws.iq;
             sa[k].q_norm = w.idx_q_norm;
@@ -2074,9 +2090,10 @@ bool qsa_joint(joint_lanes & j, const layer_weights & w, const layer_state * con
             sa[k].rope_off         = c.pos_off;
             sa[k].max_cells = sk.n_cells;
             sa[k].rope = fn::qsa::model_rope();
-            sa[k].ws = fn::qsa::carve(c.qsa_ws);
+            sa[k].ws = fn::qsa::carve(c.qsa_ws, c.qsa_ws_cells, c.qsa_ws_cert);
             sa[k].body = c.ws.sel_body;
             sa[k].offsets = c.ws.sel_off;
+            sa[k].coarse = sk.idx_coarse;
             off[k] = c.ws.sel_off;
             body[k] = c.ws.sel_body;
             peer[k] = c.rings->slot(1 - r, fn::xchg::msg::select, sel_slot);
@@ -2299,21 +2316,25 @@ size_t joint_route_bytes() {
 
 namespace {
 
-int64_t lane_kernel_ws_bytes() {
-    return align256(int64_t(fn::qsa::workspace_bytes())) + align256(int64_t(fn::qsa::attn::workspace_bytes())) +
-           align256(int64_t(fn::gdn::workspace_bytes()));
+int64_t lane_kernel_ws_bytes(int32_t max_cells, bool qsa_cert) {
+    const int32_t cells = max_cells > 0 ? max_cells : fn::qsa::max_cells;
+    return align256(int64_t(fn::qsa::workspace_bytes(cells, qsa_cert))) +
+           align256(int64_t(fn::qsa::attn::workspace_bytes())) + align256(int64_t(fn::gdn::workspace_bytes()));
 }
 
 } // namespace
 
-size_t joint_kernel_ws_bytes() {
-    return static_cast<size_t>(fn::xchg::max_lanes * lane_kernel_ws_bytes());
+size_t joint_kernel_ws_bytes(int32_t max_cells, bool qsa_cert) {
+    return static_cast<size_t>(fn::xchg::max_lanes * lane_kernel_ws_bytes(max_cells, qsa_cert));
 }
 
-void joint_lane_kernel_ws(void * base, int32_t u, card_ctx & c) {
-    uint8_t * p = static_cast<uint8_t *>(base) + int64_t(u) * lane_kernel_ws_bytes();
+void joint_lane_kernel_ws(void * base, int32_t u, card_ctx & c, int32_t max_cells, bool qsa_cert) {
+    const int32_t cells = max_cells > 0 ? max_cells : fn::qsa::max_cells;
+    uint8_t * p = static_cast<uint8_t *>(base) + int64_t(u) * lane_kernel_ws_bytes(cells, qsa_cert);
     c.qsa_ws = p;
-    p += align256(int64_t(fn::qsa::workspace_bytes()));
+    c.qsa_ws_cells = cells;
+    c.qsa_ws_cert = qsa_cert;
+    p += align256(int64_t(fn::qsa::workspace_bytes(cells, qsa_cert)));
     c.attn_ws = p;
     p += align256(int64_t(fn::qsa::attn::workspace_bytes()));
     c.gdn_ws = p;

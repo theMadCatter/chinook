@@ -5,8 +5,11 @@
 #include "fn/borrowed/gguf_tensors.h"
 #include "fn/fnfl.h"
 #include "fn/kernels/qsa/qsa.h"
+#include "fn/loader/loader.h"
 #include "fn/loader/run_load.h"
+#include "fn/loader/sha256.h"
 #include "fn/kernels/dense/dense_prompt.h"
+#include "fn/kernels/experts/experts.h"
 #include "fn/kernels/hc/hc.h"
 #include "fn/kernels/hc/hc_prompt.h"
 #include "fn/model/graph_rec.h"
@@ -15,18 +18,16 @@
 #include "fn/model/prompt.h"
 #include "fn/model/shapes.h"
 #include "fn/model/state.h"
-#include "fn/qwen35/qwen35.h"
-#include "fn/qwen35moe/qwen35moe.h"
-#include "fn/gemma4/gemma4.h"
-#include "fn/glm4moe/glm4moe.h"
-#include "fn/bailingmoe3/bailingmoe3.h"
-#include "fn/inkling2/inkling2.h"
+#include "fn/glue/builtin_engines.h"
+#include "fn/runtime/cartridge_store.h"
+#include "fn/runtime/engine_iface.h"
 #include "fn/runtime/expert_cache.h"
 #include "fn/runtime/mem_admission.h"
 #include "fn/runtime/nvtx.h"
 #include "fn/runtime/ple_host.h"
 #include "fn/runtime/runtime.h"
 #include "fn/runtime/stage.h"
+#include "fn/runtime/state_blob.h"
 #include "fn/vision/image.h"
 #include "fn/xchg/link.h"
 #include "fn/xchg/slow.h"
@@ -35,16 +36,28 @@
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
-static_assert(sizeof(fnfl_step_result::tokens) / sizeof(int32_t) == fn::runtime::max_step_tokens,
+#include <sys/stat.h>
+
+#include "fn/kernels/common/arch_caps.h"
+
+static_assert(sizeof(fnfl_step_result::tokens) / sizeof(int32_t) >= fn::runtime::max_step_tokens,
               "fnfl.h's step result must hold a step");
 static_assert(sizeof(fnfl_step_result::think_add) == sizeof(fnfl_step_result::tokens),
               "fnfl.h's step result: a reasoning count a token");
@@ -80,6 +93,156 @@ std::string resolve_default_subset(bool allow_empty) {
     return allow_empty ? std::string() : std::string(default_subset);
 }
 
+void hash_sampled_bytes(fn::loader::sha256 & h, const uint8_t * data, uint64_t size) {
+    h.update(&size, sizeof(size));
+    if (data == nullptr || size == 0) {
+        return;
+    }
+    constexpr uint64_t kFullMax = 2ull << 20;
+    if (size <= kFullMax) {
+        h.update(data, size_t(size));
+        return;
+    }
+    constexpr uint64_t kEdge   = 1ull << 20;
+    constexpr uint64_t kSlice  = 4096;
+    constexpr int32_t  kSlices = 64;
+    h.update(data, size_t(kEdge));
+    const uint64_t mid_lo = kEdge;
+    const uint64_t mid_hi = size - kEdge;
+    if (mid_hi > mid_lo + kSlice) {
+        const uint64_t span = mid_hi - mid_lo - kSlice;
+        for (int32_t i = 0; i < kSlices; ++i) {
+            const uint64_t off = mid_lo + (span * uint64_t(i)) / uint64_t(kSlices - 1);
+            h.update(data + off, size_t(kSlice));
+        }
+    }
+    h.update(data + (size - kEdge), size_t(kEdge));
+}
+
+void compute_engine_state_fp(fn::model::model & m, const fn::runtime::engine_config & c,
+                             const fnfl_load_params & params, uint8_t out[fn::runtime::ctx_fp_bytes]) {
+    fn::loader::sha256 h;
+    const auto tag = [&](const char * s) { h.update(s, std::strlen(s) + 1); };
+    tag("chinook-state-fp-v2");
+    const uint32_t blob_ver = fn::runtime::ctx_blob_version;
+    h.update(&blob_ver, sizeof(blob_ver));
+    tag(fn::arch);
+    const int64_t shapes[] = {
+        fn::n_layer, fn::n_embd, fn::n_head, fn::n_head_kv,
+        fn::n_expert, fn::n_expert_used, fn::n_hc, fn::n_ctx_train,
+    };
+    h.update(shapes, sizeof(shapes));
+
+    // Build and backend identity
+    const char * commit = fnfl_build_commit();
+    tag(commit != nullptr ? commit : "unknown");
+#ifdef FNFL_HIP
+    tag("hip");
+#else
+    tag("cuda");
+#endif
+    for (int32_t card = 0; card < 2; ++card) {
+        h.update(&m.device[card], sizeof(m.device[card]));
+        cudaDeviceProp prop{};
+        if (m.device[card] >= 0 && cudaGetDeviceProperties(&prop, m.device[card]) == cudaSuccess) {
+            tag(prop.name);
+            h.update(&prop.major, sizeof(prop.major));
+            h.update(&prop.minor, sizeof(prop.minor));
+            h.update(&prop.multiProcessorCount, sizeof(prop.multiProcessorCount));
+#ifdef FNFL_HIP
+            tag(prop.gcnArchName);
+#endif
+        }
+    }
+
+    // Model source metadata + file content samples + merged LoRA tensors
+    const std::string src_fp = fn::loader::source_fingerprint(m);
+    h.update(src_fp.data(), src_fp.size());
+    const uint64_t n_files = m.files.size();
+    h.update(&n_files, sizeof(n_files));
+    for (const auto & f : m.files) {
+        if (f) {
+            hash_sampled_bytes(h, f->data(), f->size());
+        }
+    }
+    const uint64_t n_lora_owned = m.lora_owned.size();
+    h.update(&n_lora_owned, sizeof(n_lora_owned));
+    for (const auto & buf : m.lora_owned) {
+        if (buf) {
+            hash_sampled_bytes(h, buf->data(), buf->size());
+        }
+    }
+    if (m.ple_owned.data() != nullptr && m.ple_owned.size() > 0) {
+        hash_sampled_bytes(h, m.ple_owned.data(), m.ple_owned.size());
+    }
+
+    // Runtime state and numerical execution configuration (hash fields individually; never hash struct padding)
+    h.update(&m.n_cells, sizeof(m.n_cells));
+    h.update(&m.prompt_chunk_rows, sizeof(m.prompt_chunk_rows));
+    const uint8_t flags[] = {
+        uint8_t(m.kv_q8 ? 1 : 0),
+        uint8_t(m.qsa_cert ? 1 : 0),
+        uint8_t(m.skip_draft ? 1 : 0),
+        uint8_t(m.single ? 1 : 0),
+        uint8_t(m.expert_cache ? 1 : 0),
+        uint8_t(m.kv_host ? 1 : 0),
+        uint8_t(m.win.head ? 1 : 0),
+        uint8_t(m.pool != nullptr ? 1 : 0),
+        uint8_t(c.draft.on ? 1 : 0),
+        uint8_t(c.hybrid ? 1 : 0),
+        uint8_t(params.config.deterministic ? 1 : 0),
+    };
+    h.update(flags, sizeof(flags));
+    h.update(&m.kv_window, sizeof(m.kv_window));
+    h.update(&m.win.lo, sizeof(m.win.lo));
+    h.update(&m.win.hi, sizeof(m.win.hi));
+    tag(m.ple_source_path.c_str());
+    h.update(&m.ple_bytes, sizeof(m.ple_bytes));
+    tag(m.draft_expert_format != nullptr ? m.draft_expert_format : "");
+    tag(c.draft.attention.c_str());
+    tag(c.draft.subset.c_str());
+    if (c.draft.on && !c.draft.subset.empty()) {
+        struct stat ssb {};
+        if (::stat(c.draft.subset.c_str(), &ssb) == 0) {
+            const int64_t sid[3] = {int64_t(ssb.st_size), int64_t(ssb.st_mtim.tv_sec), int64_t(ssb.st_mtim.tv_nsec)};
+            h.update(sid, sizeof(sid));
+        }
+    }
+    tag(c.dflash2_path.c_str());
+    tag(params.config.kv_format.c_str());
+    h.update(&params.config.route_norm_k, sizeof(params.config.route_norm_k));
+    const uint64_t n_settings = params.config.settings.size();
+    h.update(&n_settings, sizeof(n_settings));
+    for (const auto & kv : params.config.settings) {
+        tag(kv.first.c_str());
+        tag(kv.second.c_str());
+    }
+
+    // Canonical state class/part layout capacities for slot 0
+    {
+        const fn::model::slot_scope bind(m, 0);
+        for (const char * cname : fn::runtime::ctx_class_names()) {
+            const fn::model::reserved_class * rc = m.state_class(cname);
+            const uint8_t present = rc != nullptr ? 1 : 0;
+            h.update(&present, sizeof(present));
+            if (rc != nullptr) {
+                const uint64_t np = rc->plan.parts.size();
+                h.update(&np, sizeof(np));
+                for (const auto & pt : rc->plan.parts) {
+                    tag(pt.name.c_str());
+                    h.update(pt.bytes, sizeof(pt.bytes));
+                }
+            }
+        }
+    }
+
+    const fn::loader::digest dig = h.finish();
+    std::memcpy(out, dig.data(), fn::runtime::ctx_fp_bytes);
+    if (!fn::runtime::ctx_fp_nonzero(out)) {
+        out[0] = 1;
+    }
+}
+
 } // namespace
 
 // TTTS1: the split's leader side: the link, its port, the boundary buffers, the prompt crossing, the leader and its
@@ -104,19 +267,12 @@ struct fnfl_split_side {
 };
 
 struct fnfl_engine {
-    fn::runtime::engine rt;
-    std::unique_ptr<fn::qwen35::engine>      q35;  // general.architecture "qwen35" (fn/qwen35/)
-    std::unique_ptr<fn::qwen35moe::engine>   q35m; // general.architecture "qwen35moe" (fn/qwen35moe/)
-    std::unique_ptr<fn::gemma4::engine>      g4;   // general.architecture "gemma4" (fn/gemma4/)
-    std::unique_ptr<fn::glm4moe::engine>     glm4; // general.architecture "glm4moe" (fn/glm4moe/)
-    std::unique_ptr<fn::bailingmoe3::engine> bm3;  // general.architecture "bailingmoe3" (fn/bailingmoe3/)
-    std::unique_ptr<fn::inkling2::engine>    ink2; // general.architecture "inkling2" / "inkling2_loop" (fn/inkling2/)
-    std::unique_ptr<fnfl_split_side> split;
+    fn::runtime::engine                              rt;
+    std::unique_ptr<fn::standalone_engine>           ext;
+    std::shared_ptr<const fn::engine_descriptor>     desc;
+    std::unique_ptr<fnfl_split_side>                 split;
 
-    bool standalone() const {
-        return q35 != nullptr || q35m != nullptr || g4 != nullptr || glm4 != nullptr || bm3 != nullptr ||
-               ink2 != nullptr;
-    }
+    bool standalone() const { return ext != nullptr; }
     // APF1: the last paced read step's decision (fnfl_pace_last), and when it was taken (the books' clock)
     fn::runtime::pace::decision      last_pace;
     double                           last_pace_t = -1;
@@ -214,6 +370,11 @@ bool fnfl_settings(const fnfl_config & c, fn::settings::values & v, std::string 
         }
     }
     const bool cached = (c.single_card >= 0 && c.single_resident != 1) || c.cached_tp;
+    if (cached && fn::experts::max_slots > 64) { // the expert cache's CPU slot mask (experts.h down_args::ext_slots) is 64 bits
+        err = "a test-time routed top-k exceeding 64 routing slots (-DFNFL_QWEN4_TOPK) needs a resident mode "
+              "(--fnfl-single-resident on, or resident TP): the expert cache's CPU slot mask holds 64 routed slots";
+        return false;
+    }
     if (!cached && v.any(1)) {
         err = c.single_card >= 0 && c.single_resident == 1
                   ? "an expert cache setting cannot be used with --fnfl-single-resident on (no expert cache); "
@@ -270,13 +431,14 @@ static void startup_ledger(const fn::model::model & m, const fn::runtime::engine
         }
     }
     (void)pooled_tail;
+    const int32_t l1_rows = fn::model::resolve_lane1_rows(m.prompt_chunk_rows);
     fprintf(stderr,
             "FNFL: MU1 ledger: %d slots; a slot's own classes (GDN state and histories, round and pass, draft round, "
             "sampler) %.2f / %.2f MiB on cards 0 / 1, %d copies; the engine's classes %.2f / %.2f MiB; the "
             "other-reader lane (its arena for %d-row chunks in %d-row halves and its staging) %.2f / %.2f MiB\n",
             m.n_slots, double(slot_b[0]) / 1048576.0, double(slot_b[1]) / 1048576.0, m.n_slots,
-            double(engine_b[0]) / 1048576.0, double(engine_b[1]) / 1048576.0, fn::model::lane_rows,
-            fn::model::lane_half_rows, double(lane_b[0]) / 1048576.0, double(lane_b[1]) / 1048576.0);
+            double(engine_b[0]) / 1048576.0, double(engine_b[1]) / 1048576.0, l1_rows,
+            l1_rows / 2, double(lane_b[0]) / 1048576.0, double(lane_b[1]) / 1048576.0);
     int64_t graphs[2] = {0, 0};
     for (int32_t s = 0; s < rt.n_slots(); ++s) {
         for (int32_t c = 0; c < 2; ++c) {
@@ -388,11 +550,6 @@ bool env_is(const char * name, const char * value) {
     return e != nullptr && std::strcmp(e, value) == 0;
 }
 
-std::string lower(std::string v) {
-    std::transform(v.begin(), v.end(), v.begin(), [](unsigned char ch) { return char(std::tolower(ch)); });
-    return v;
-}
-
 #ifndef FNFL_HIP
 // the visible NVIDIA cards before CUDA starts (CUDA_VISIBLE_DEVICES, else the driver's list): the expert cache's
 // eager module loading must be set before the first runtime call; -1 when unknown
@@ -417,138 +574,240 @@ int32_t visible_gpus_before_init() {
 }
 #endif
 
-// a sibling MTP draft for Gemma 4: mtp-*gemma*.gguf beside the model, Q8_0 preferred, else the first by name
-std::string find_gemma4_mtp(const std::filesystem::path & model) {
-    std::error_code ec;
-    std::vector<std::filesystem::path> found;
-    const std::filesystem::path dir = model.parent_path().empty() ? std::filesystem::path(".") : model.parent_path();
-    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        const std::string name = lower(it->path().filename().string());
-        if (it->is_regular_file(ec) && name.rfind("mtp-", 0) == 0 && name.find("gemma") != std::string::npos &&
-            name.size() > 5 && name.compare(name.size() - 5, 5, ".gguf") == 0 && it->path() != model) {
-            found.push_back(it->path());
-        }
-    }
-    std::sort(found.begin(), found.end());
-    for (const auto & f : found) {
-        if (lower(f.filename().string()).find("q8_0") != std::string::npos) {
-            return f.string();
-        }
-    }
-    return found.empty() ? std::string() : found.front().string();
-}
-
-// a sibling DSpark draft for Inkling 2: dspark-*.gguf beside the model, non-*_old and Q8_0 preferred
-std::string find_inkling2_dspark(const std::filesystem::path & model) {
-    std::error_code ec;
-    std::vector<std::filesystem::path> found;
-    const std::filesystem::path dir = model.parent_path().empty() ? std::filesystem::path(".") : model.parent_path();
-    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-        const std::string name = lower(it->path().filename().string());
-        if (it->is_regular_file(ec) && name.rfind("dspark-", 0) == 0 && name.size() > 5 &&
-            name.compare(name.size() - 5, 5, ".gguf") == 0 && it->path() != model) {
-            found.push_back(it->path());
-        }
-    }
-    std::sort(found.begin(), found.end());
-    for (const auto & f : found) {
-        const std::string n = lower(f.filename().string());
-        if (n.find("_old") == std::string::npos && n.find("q8_0") != std::string::npos) {
-            return f.string();
-        }
-    }
-    for (const auto & f : found) {
-        if (lower(f.filename().string()).find("_old") == std::string::npos) {
-            return f.string();
-        }
-    }
-    return found.empty() ? std::string() : found.front().string();
-}
-
-// SR1's estimate of the device bytes one card holds with every routed expert resident, or -1 (err set) when a GGUF
-// cannot be read. The terms: every tensor of the model's shards but the host token table (per_layer_token_embd, read
-// on the host from the file mapping); the routed down held Q5_K where the file has Q4_K (src_conv::q4_k_q5_k, 176
-// bytes a block for 144); a separate draft file as stored; the KV at the context (fn::model::bytes_per_cell of both
-// logical cards: the target K/V, the draft's KV and the index keys); and sr1_work_bytes for the CUDA context, the
-// graphs, the prompt arena, the recurrent state, the checkpoints' device side and the scratch.
-constexpr int64_t  sr1_work_bytes   = 3ll << 30;   // context, graphs, prompt arena, state, scratch
-constexpr uint64_t sr1_margin_bytes = 1ull << 30;  // left free on the card at the estimate
+// Core device VRAM estimate helpers; returns -1 (err set) when a GGUF cannot be read. Terms: every model tensor except
+// host-only tensors (per_layer_token_embd), using each format's packed device size (matching fn/loader/loader.cpp);
+// a separate draft file as stored; device-side mmproj if not --fnfl-vision-host; the KV cache at the configured
+// context; plus fixed context/graph/workspace/state overhead.
+constexpr int64_t  sr1_work_bytes   = (fn::n_expert_used > fn::n_expert_used_train ? 4ll : 3ll) << 30;    // 1 card: both logical cards' state, prompt arena, graphs, context (+1 GiB for extended top-k scratch)
+constexpr uint64_t sr1_margin_bytes = 1ull << 30;   // 1 card: headroom left free at the estimate
+constexpr int64_t  tp_work_bytes    = (2ll << 30) + (fn::n_expert_used > fn::n_expert_used_train ? (512ll << 20) : 0ll); // 2-card TP: per-card state, prompt arena, graphs, context (~2 GiB measured)
+constexpr uint64_t tp_margin_bytes  = 512ull << 20; // 2-card TP: per-card headroom left free at the estimate
 // MS1: each slot past the first: its own classes (GDN state and histories, round and pass, draft round, sampler: 2 x
 // 108.6 MiB) and its graphs; measured 323 MiB a slot on one V100 (Qwen4-35B-A3B, 229376 cells, KV8, 1 vs 4 slots)
 constexpr int64_t  sr1_slot_bytes   = 336ll << 20;
 
-int64_t sr1_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g, bool kv_q8, std::string & err) {
-    std::vector<std::string> shards;
-    if (!fnfl_gguf_shard_paths(p.model_path, shards, err)) {
-        return -1;
-    }
-    const bool has_separate_draft = !p.draft_path.empty() && p.draft_path != p.model_path;
-    const std::string draft_pfx   = "blk." + std::to_string(fn::n_layer) + ".";
+int64_t core_tensor_device_bytes(const fnfl_gguf_tensor & t, bool is_draft, bool draft_q5k) {
     const auto ends_with = [](const std::string & s, const char * suf) {
         const size_t sl = std::strlen(suf);
         return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
     };
-    int64_t bytes = 0;
+    constexpr bool dn256_ok = (fn::n_ff_expert / 2) % 256 == 0;
+    const std::string & ty  = t.type_name;
+    const int64_t n         = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
+    const bool kq           = ty == "q4_K" || ty == "q5_K" || ty == "q6_K";
+    const bool iq1          = ty == "iq1_s" || ty == "iq1_m";
+    const bool is_down      = t.name.find("ffn_down_exps") != std::string::npos;
+    const bool is_gu        = t.name.find("ffn_gate_exps") != std::string::npos ||
+                              t.name.find("ffn_up_exps") != std::string::npos;
+    const bool is_shexp     = ends_with(t.name, ".ffn_gate_shexp.weight") ||
+                              ends_with(t.name, ".ffn_up_shexp.weight") ||
+                              ends_with(t.name, ".ffn_down_shexp.weight");
+    if (is_down) {
+        if (ty == "q2_0" || ty == "iq4_nl" || ty == "q5_1") {
+            return int64_t(t.bytes);
+        }
+        if (ty == "q8_0") {
+            if (is_draft && draft_q5k && dn256_ok && t.ne[0] % 256 == 0) {
+                return (n / 256) * 224;
+            }
+            return (n / 32) * 34;
+        }
+        if (ty == "q4_K") {
+            return (!is_draft && dn256_ok) ? (n / 256) * 160 : (n / 32) * 34;
+        }
+        if (ty == "q5_K") {
+            return dn256_ok ? (n / 256) * 224 : (n / 32) * 34;
+        }
+        if (ty == "q6_K") {
+            return (!is_draft && dn256_ok) ? (n / 256) * 224 : (n / 32) * 34;
+        }
+        if (ty == "iq3_s") {
+            return (!is_draft && dn256_ok) ? (n / 256) * 128 : (n / 32) * 34;
+        }
+        if (ty == "iq4_xs") {
+            return (!is_draft && dn256_ok) ? (n / 256) * 144 : (n / 32) * 34;
+        }
+        return (n / 32) * 34;
+    }
+    if (is_gu) {
+        if (ty == "q8_0") {
+            if (is_draft && draft_q5k && dn256_ok && t.ne[0] % 256 == 0) {
+                return (n / 256) * 180;
+            }
+            return (n / 32) * 34;
+        }
+        if (ty == "q4_K") {
+            return !is_draft ? (n / 256) * 148 : (n / 32) * 34;
+        }
+        if (ty == "q5_K") {
+            return (n / 256) * 180;
+        }
+        if (ty == "q6_K") {
+            return !is_draft ? int64_t(t.bytes) : (n / 32) * 34;
+        }
+        if (ty == "iq4_xs") {
+            return !is_draft ? (n / 256) * 138 : (n / 32) * 34;
+        }
+        if (iq1 || ty == "bf16") {
+            return (n / 32) * 34;
+        }
+        return int64_t(t.bytes);
+    }
+    if ((t.name == "token_embd.weight" && kq) ||
+        (t.name == "output.weight" && (ty == "q4_K" || ty == "iq4_xs")) ||
+        (is_shexp && (kq || ty == "iq4_xs" || ty == "bf16"))) {
+        return (n / 32) * 34;
+    }
+    return int64_t(t.bytes);
+}
+
+bool core_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g, bool kv_q8, bool single_card,
+                          int64_t est[2], std::string & err) {
+    est[0] = est[1] = 0;
+    std::vector<std::string> shards;
+    if (!fnfl_gguf_shard_paths(p.model_path, shards, err)) {
+        return false;
+    }
+    const bool skip_draft         = p.config.spec_d == 0 || (!p.config.dflash2_path.empty() && !p.config.hybrid);
+    const bool has_separate_draft = !skip_draft && !p.draft_path.empty() && p.draft_path != p.model_path;
+    const bool draft_q5k          = env_is("FNFL_DRAFT_EXPERTS_Q5K", "1");
+    const std::string draft_pfx   = "blk." + std::to_string(fn::n_layer) + ".";
+    std::unordered_map<std::string_view, const fn::model::tensor_place *> place_map;
+    if (!single_card) {
+        place_map.reserve(size_t(fn::model::n_tensors));
+        for (int32_t i = 0; i < fn::model::n_tensors; ++i) {
+            place_map.emplace(fn::model::tensors[i].name, &fn::model::tensors[i]);
+        }
+    }
+    int64_t wbytes[2] = {0, 0};
     for (const std::string & path : shards) {
+        if (!p.config.ple_gguf.empty() && &path != &shards.front()) {
+            std::error_code ec;
+            if (!std::filesystem::exists(path, ec)) {
+                continue;
+            }
+        }
         fnfl_gguf_dir dir;
         if (!fnfl_gguf_read_dir(path, dir, err)) {
-            return -1;
+            return false;
         }
         for (const fnfl_gguf_tensor & t : dir.tensors) {
             if (t.name == "per_layer_token_embd.weight") {
                 continue;
             }
             const bool is_draft = t.name.rfind(draft_pfx, 0) == 0;
-            if (has_separate_draft && is_draft) {
+            if ((skip_draft || has_separate_draft) && is_draft) {
                 continue;
             }
-            const std::string & ty = t.type_name;
-            const int64_t n        = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
-            const bool kq          = ty == "q4_K" || ty == "q5_K" || ty == "q6_K";
-            const bool iq1         = ty == "iq1_s" || ty == "iq1_m";
-            const bool iq_down     = iq1 || ty == "iq2_xxs" || ty == "iq2_xs" || ty == "iq2_s" ||
-                                     ty == "iq3_xxs" || ty == "iq3_s" || ty == "iq4_xs";
-            const bool is_down     = t.name.find("ffn_down_exps") != std::string::npos;
-            const bool is_gu       = t.name.find("ffn_gate_exps") != std::string::npos ||
-                                     t.name.find("ffn_up_exps") != std::string::npos;
-            const bool is_shexp    = ends_with(t.name, ".ffn_gate_shexp.weight") ||
-                                     ends_with(t.name, ".ffn_up_shexp.weight") ||
-                                     ends_with(t.name, ".ffn_down_shexp.weight");
-            if (is_down && ty == "q4_K" && !is_draft) {
-                bytes += int64_t(t.bytes / 144 * 176);
-            } else if ((is_down && (iq_down || (is_draft && ty == "q4_K") || ty == "bf16")) ||
-                       (is_gu && (iq1 || ty == "iq4_xs" || ty == "q6_K" || ty == "bf16" ||
-                                  (is_draft && ty == "q4_K"))) ||
-                       (t.name == "token_embd.weight" && kq) ||
-                       (t.name == "output.weight" && (ty == "q4_K" || ty == "iq4_xs")) ||
-                       (is_shexp && (kq || ty == "iq4_xs" || ty == "bf16"))) {
-                bytes += n / 32 * 34;
+            const int64_t tb = core_tensor_device_bytes(t, is_draft, draft_q5k);
+            if (single_card) {
+                wbytes[0] += tb;
             } else {
-                bytes += int64_t(t.bytes);
+                const auto it = place_map.find(t.name);
+                if (it != place_map.end()) {
+                    const fn::model::tensor_place & tp = *it->second;
+                    if (tp.card[0].bytes == 0 && tp.card[1].bytes == 0) {
+                        continue;
+                    }
+                    if (tp.card[0].bytes == tp.stored_bytes && tp.card[1].bytes == tp.stored_bytes) {
+                        wbytes[0] += tb;
+                        wbytes[1] += tb;
+                    } else if (tp.card[1].bytes == 0) {
+                        wbytes[0] += tb;
+                    } else if (tp.card[0].bytes == 0) {
+                        wbytes[1] += tb;
+                    } else {
+                        wbytes[0] += (tb + 1) / 2;
+                        wbytes[1] += (tb + 1) / 2;
+                    }
+                } else {
+                    wbytes[0] += (tb + 1) / 2;
+                    wbytes[1] += (tb + 1) / 2;
+                }
             }
         }
     }
     if (has_separate_draft) {
         std::error_code ec;
         const auto n = std::filesystem::file_size(std::filesystem::path(p.draft_path), ec);
-        bytes += ec ? 0 : int64_t(n);
+        const int64_t db = ec ? 0 : int64_t(n);
+        if (single_card) {
+            wbytes[0] += db;
+        } else {
+            wbytes[0] += (db + 1) / 2;
+            wbytes[1] += (db + 1) / 2;
+        }
     }
     if (!p.config.mmproj.empty() && !p.config.vision_host) {
         std::error_code ec;
         const auto n = std::filesystem::file_size(std::filesystem::path(p.config.mmproj), ec);
-        bytes += ec ? 0 : int64_t(n);
+        const int64_t mb = ec ? 0 : int64_t(n);
+        wbytes[0] += mb;
+        if (!single_card) {
+            wbytes[1] += mb;
+        }
     }
     // match fnfl_load_impl: clamp the slot context to min(n_ctx_train, fn::qsa::max_cells)
     const int64_t max_slot_ctx = g.n_ctx_train > 0 ? std::min<int64_t>(g.n_ctx_train, fn::qsa::max_cells)
                                                    : int64_t(fn::qsa::max_cells);
     const int64_t n_ctx        = p.n_ctx > 0 ? std::min<int64_t>(p.n_ctx, max_slot_ctx) : max_slot_ctx;
-    const int64_t cell         = fn::model::bytes_per_cell(0, kv_q8) + fn::model::bytes_per_cell(1, kv_q8);
-    return bytes + n_ctx * cell + sr1_work_bytes + int64_t(std::max(p.n_parallel, 1) - 1) * sr1_slot_bytes;
+    const int64_t kv_cells     = (kv_q8 && p.n_parallel > 1 && p.n_ctx > 0) ? int64_t(p.n_ctx) : n_ctx;
+    const int64_t extra_slots  = int64_t(std::max(p.n_parallel, 1) - 1);
+    const bool    cert_on      = p.config.qsa_cert || fn::qsa::cert_enabled();
+    const int64_t n_slots_est  = int64_t(std::max(p.n_parallel, 1));
+    int64_t cert_card_bytes[2] = {0, 0};
+    if (cert_on) {
+        const int32_t blk_slot = fn::qsa::blocks_complete(int32_t(n_ctx));
+        const int64_t cbytes   = int64_t(fn::qsa::coarse_bytes(blk_slot));
+        const int64_t ws_delta = int64_t(fn::qsa::workspace_bytes(int32_t(n_ctx), true)) -
+                                 int64_t(fn::qsa::workspace_bytes(int32_t(n_ctx), false));
+        for (int32_t c = 0; c < 2; ++c) {
+            int32_t owned = 0;
+            for (int32_t l = fn::full_attn_interval - 1; l < fn::n_layer; l += fn::full_attn_interval) {
+                owned += ((l / fn::full_attn_interval) % 2) == c ? 1 : 0;
+            }
+            // Non-pooled per-slot target + draft coarse buffers + per-slot QSA cert workspace delta
+            cert_card_bytes[c] = n_slots_est * ((int64_t(owned) + 1) * cbytes + ws_delta);
+        }
+    }
+    const int32_t def_chunk = fn::model::prompt_chunk_rows;
+    const int32_t rc        = fn::model::resolve_prompt_chunk_rows(p.config.prompt_chunk_rows, single_card, false);
+    if (single_card) {
+        const int64_t cell = fn::model::bytes_per_cell(0, kv_q8) + fn::model::bytes_per_cell(1, kv_q8);
+        int64_t chunk_save = 0;
+        if (rc < def_chunk) {
+            const int64_t arena_def = fn::model::prompt_arena_bytes(def_chunk, def_chunk / 2, true, 0, int32_t(n_ctx)) +
+                                      fn::model::prompt_arena_bytes(def_chunk, def_chunk / 2, true, 1, int32_t(n_ctx));
+            const int64_t arena_rc  = fn::model::prompt_arena_bytes(rc, rc / 2, true, 0, int32_t(n_ctx)) +
+                                      fn::model::prompt_arena_bytes(rc, rc / 2, true, 1, int32_t(n_ctx));
+            chunk_save = std::max<int64_t>(0, arena_def - arena_rc) + 2LL * int64_t(def_chunk - rc) * fn::n_embd * 4;
+        }
+        est[0] = std::max<int64_t>(0, wbytes[0] + kv_cells * cell + sr1_work_bytes + extra_slots * sr1_slot_bytes +
+                                          cert_card_bytes[0] + cert_card_bytes[1] - chunk_save);
+        est[1] = est[0];
+    } else {
+        for (int32_t c = 0; c < 2; ++c) {
+            int64_t chunk_save = 0;
+            if (rc < def_chunk) {
+                const int64_t arena_def = fn::model::prompt_arena_bytes(def_chunk, def_chunk / 2, false, c, int32_t(n_ctx));
+                const int64_t arena_rc  = fn::model::prompt_arena_bytes(rc, rc / 2, false, c, int32_t(n_ctx));
+                chunk_save = std::max<int64_t>(0, arena_def - arena_rc) + 2LL * int64_t(def_chunk - rc) * fn::n_embd * 4;
+            }
+            est[c] = std::max<int64_t>(0, wbytes[c] + kv_cells * fn::model::bytes_per_cell(c, kv_q8) + tp_work_bytes +
+                                              extra_slots * (sr1_slot_bytes / 2) + cert_card_bytes[c] - chunk_save);
+        }
+    }
+    return true;
+}
+
+int64_t sr1_device_estimate(const fnfl_load_params & p, const fnfl_gguf_meta & g, bool kv_q8, std::string & err) {
+    int64_t est[2] = {0, 0};
+    return core_device_estimate(p, g, kv_q8, /*single_card=*/true, est, err) ? est[0] : -1;
 }
 
 // ADM2: the host bytes the expert cache holds for the core engine (fn/runtime/cache_residency.cpp): the pinned
-// backing of every routed expert in the cache's formats (a down the CPU products do not take is held Q8_0, 34 bytes
-// a 32 values) and the native views' file pages, held resident for the CPU experts. -1 (err set) when a GGUF cannot
+// backing of every routed expert in the cache's formats and the native views' file pages (held resident only for
+// unconverted tensors; converted tensors serve CPU misses from the pinned backing). -1 (err set) when a GGUF cannot
 // be read
 int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t & native, std::string & err) {
     backing = native = 0;
@@ -557,7 +816,14 @@ int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t 
         return -1;
     }
     const std::string draft_pfx = "blk." + std::to_string(fn::n_layer) + ".";
+    constexpr bool k_down_ok = (fn::n_ff_expert / 2) % 256 == 0;
     for (const std::string & path : shards) {
+        if (!p.config.ple_gguf.empty() && &path != &shards.front()) {
+            std::error_code ec;
+            if (!std::filesystem::exists(path, ec)) {
+                continue;
+            }
+        }
         fnfl_gguf_dir dir;
         if (!fnfl_gguf_read_dir(path, dir, err)) {
             return -1;
@@ -567,48 +833,140 @@ int64_t cache_host_bytes(const fnfl_load_params & p, int64_t & backing, int64_t 
                 t.name.find("_exps.") == std::string::npos) {
                 continue;
             }
-            native += int64_t(t.bytes);
             const bool down = t.name.find("ffn_down_exps") != std::string::npos;
-            const bool cpu_down = t.type_name == "q8_0" || t.type_name == "q5_1" || t.type_name == "iq4_nl" ||
-                                  t.type_name == "q2_0";
-            const bool gu_to_q8 = !down && (t.type_name == "q6_K" || t.type_name == "iq4_xs" ||
-                                            t.type_name == "iq1_s" || t.type_name == "iq1_m" ||
-                                            t.type_name == "bf16");
             const int64_t n = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
-            backing += (down && !cpu_down) || gu_to_q8 ? n / 32 * 34 : int64_t(t.bytes);
+            const bool dn_small = down && (t.type_name == "q8_0" || t.type_name == "q5_1" ||
+                                           t.type_name == "iq4_nl" || t.type_name == "q2_0");
+            const bool dn_256_native = down && k_down_ok &&
+                                       (t.type_name == "q4_K" || t.type_name == "q5_K" || t.type_name == "q6_K" ||
+                                        t.type_name == "iq3_s" || t.type_name == "iq4_xs");
+            const bool dn_to_q8 = down && !dn_small && !dn_256_native;
+            const bool gu_to_q8 = !down && (t.type_name == "iq1_s" || t.type_name == "iq1_m" ||
+                                            t.type_name == "bf16");
+            if (!dn_to_q8 && !gu_to_q8) {
+                native += int64_t(t.bytes);
+            }
+            if (dn_to_q8 || gu_to_q8) {
+                backing += (n / 32) * 34;
+            } else if (down && k_down_ok && t.type_name == "q4_K") {
+                backing += (n / 256) * 160;
+            } else if (down && k_down_ok && (t.type_name == "q5_K" || t.type_name == "q6_K")) {
+                // Packed Q5_K / Q6_K down: 56 bytes per 64 weights = 224 bytes per 256
+                backing += (n / 256) * 224;
+            } else if (down && k_down_ok && t.type_name == "iq3_s") {
+                backing += (n / 256) * 128;
+            } else if (down && k_down_ok && t.type_name == "iq4_xs") {
+                backing += (n / 256) * 144;
+            } else if (!down && (t.type_name == "q4_K" || t.type_name == "q5_K")) {
+                // Packed Q4_K / Q5_K gate/up adds 4 bytes per 256-weight super-block (unpacked scales)
+                backing += int64_t(t.bytes) + (n / 256) * 4;
+            } else if (!down && t.type_name == "iq4_xs") {
+                // Packed IQ4_XS gate/up adds 2 bytes per 256-weight super-block
+                backing += int64_t(t.bytes) + (n / 256) * 2;
+            } else {
+                backing += int64_t(t.bytes);
+            }
         }
     }
     return backing + native;
 }
 
-// the plan's adjustments on a copy of the launch parameters; false (err set) only when the GGUF cannot be read
+// VRAM admission for the standalone engines (gemma4, qwen35, qwen35moe, glm4moe, bailingmoe3, inkling2): a lower
+// bound on the weight bytes each card must hold, so a launch that cannot fit is refused before any cudaMalloc.
+// Counted: the trunk layers' tensors (blk.i with i < block_count - nextn_predict_layers; the bundled NextN/MTP
+// blocks are left out since some engines skip them), split evenly over the cards (TP=2 shards most of them and
+// replicates the rest, so the larger card holds at least half). Float tensors count at their Q8_0 size (qwen35moe
+// converts float experts to Q8_0). Not counted, so the bound stays low: token_embd (sharded, or on the host with
+// --fnfl-host-embd), output, the norms outside the layers, the KV cache, activations and graphs. inkling2 also leaves
+// out the routed experts (_exps), which its loader can spill to host RAM. A separate draft (-md) adds its tensors less
+// its token table, split the same way. -1 (err set) when a GGUF cannot be read.
+constexpr int64_t vram_floor_bytes = 256ll << 20; // per card: CUDA context plus a minimal KV and workspace
+
+int64_t standalone_weight_floor(const std::string & path, const std::string & arch, bool skip_experts,
+                                bool trunk_only, std::string & err) {
+    std::vector<std::string> shards;
+    if (!fnfl_gguf_shard_paths(path, shards, err)) {
+        return -1;
+    }
+    int64_t trunk = -1;
+    if (trunk_only) {
+        const int64_t blocks = fnfl_gguf_read_int(shards[0], arch + ".block_count");
+        const int64_t nextn  = std::max<int64_t>(0, fnfl_gguf_read_int(shards[0], arch + ".nextn_predict_layers"));
+        trunk                = blocks > 0 ? blocks - nextn : -1;
+    }
+    int64_t sum = 0;
+    for (const std::string & sp : shards) {
+        fnfl_gguf_dir dir;
+        if (!fnfl_gguf_read_dir(sp, dir, err)) {
+            return -1;
+        }
+        for (const fnfl_gguf_tensor & t : dir.tensors) {
+            if (trunk_only) {
+                if (trunk <= 0 || t.name.rfind("blk.", 0) != 0) {
+                    continue;
+                }
+                const int64_t il = std::strtoll(t.name.c_str() + 4, nullptr, 10);
+                if (il < 0 || il >= trunk) {
+                    continue;
+                }
+            } else if (t.name == "token_embd.weight" || t.name == "per_layer_token_embd.weight") {
+                continue;
+            }
+            if (skip_experts && t.name.find("_exps") != std::string::npos) {
+                continue;
+            }
+            const int64_t n   = t.ne[0] * t.ne[1] * t.ne[2] * t.ne[3];
+            const bool    flt = t.type_name == "f32" || t.type_name == "f16" || t.type_name == "bf16";
+            sum += flt ? std::min<int64_t>(int64_t(t.bytes), (n / 32) * 34) : int64_t(t.bytes);
+        }
+    }
+    return sum;
+}
+
+// the plan's adjustments on a copy of the launch parameters; false (err set) on unreadable GGUF, invalid config, or
+// admission refusal
 bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     namespace fs = std::filesystem;
+    fn::register_builtin_engines();
     fnfl_config & c = p.config;
     const bool auto_on = !c.no_autoconfig && !env_is("CHINOOK_AUTOCONFIG", "0");
     fnfl_gguf_meta g;
-    if (!fnfl_gguf_read_meta(p.model_path, g, err)) {
+    if (!fnfl_gguf_read_meta(p.model_path, g, err, p.config.ple_gguf)) {
         return false;
     }
     const bool core = g.arch == fn::arch;
-    const bool q35  = g.arch == "qwen35";
-    const bool q35m = g.arch == "qwen35moe";
-    const bool g4   = g.arch == "gemma4";
-    const bool glm4 = g.arch == "glm4moe";
-    const bool bm3  = g.arch == "bailingmoe3";
-    const bool ink2 = g.arch == "inkling2" || g.arch == "inkling2_loop";
-    const bool no_mtp_subset = g4 || glm4 || bm3 || ink2;
+    const std::shared_ptr<const fn::engine_descriptor> desc = core ? nullptr : fn::find_engine(g.arch);
+    if (c.prompt_chunk_rows != 0) {
+        if (!core && !(desc != nullptr && desc->supports_prompt_chunk)) {
+            std::fprintf(stderr,
+                         "CHINOOK_PLAN: note: --fnfl-prompt-chunk %d applies to %s / muse-glimmer only (ignored for %s)\n",
+                         c.prompt_chunk_rows, fn::arch, g.arch.c_str());
+        } else if (core && !fn::model::valid_prompt_chunk_rows(c.prompt_chunk_rows)) {
+            err = "FNFL: --fnfl-prompt-chunk must be " + std::to_string(fn::model::min_prompt_chunk_rows) + ".." +
+                  std::to_string(fn::model::prompt_chunk_rows) + " in multiples of 256";
+            return false;
+        } else if (core && c.split_layer != 0) {
+            err = "FNFL: --fnfl-prompt-chunk is not supported with --fnfl-split-layer";
+            return false;
+        }
+    }
+    const bool no_mtp_subset      = desc != nullptr && !desc->uses_draft_subset;
+    const bool supports_host_embd = desc != nullptr && desc->supports_host_embd;
     std::string why; // the reasons, for CHINOOK_EXPLAIN
     // host-RAM admission: what the launch asked for itself (explicit features are refused when over budget; the
     // plan's own additions are skipped instead)
     const bool vision_host_in = c.vision_host;
 
 #ifndef FNFL_HIP
-    // ME1 on one card needs eager module loading, set before CUDA starts (arg.cpp does it for an explicit flag)
+    // ME1 (single-card or auto cached-TP) needs eager module loading, set before CUDA starts
+    // (arg.cpp does it for explicit flags)
     if (auto_on && core && c.single_card < 0 && !c.cached_tp && c.split_layer == 0 &&
-        std::getenv("CUDA_MODULE_LOADING") == nullptr &&
-        visible_gpus_before_init() == 1) {
-        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+        std::getenv("CUDA_MODULE_LOADING") == nullptr) {
+        const int32_t vis = visible_gpus_before_init();
+        const bool slots_allow_cached = p.n_parallel <= 1 || c.n_parallel_auto;
+        if (vis == 1 || (vis != 0 && slots_allow_cached && c.kv_format != "q8")) {
+            setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+        }
     }
 #endif
     int n_dev = 0;
@@ -619,26 +977,37 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     // the cards' names and total memory (properties only: no context is made on a card the launch does not use)
     std::string gpus;
     std::vector<uint64_t> total(size_t(std::max(n_dev, 0)), 0);
+    std::vector<bool>     is_uma(size_t(std::max(n_dev, 0)), false);
     for (int d = 0; d < n_dev; d++) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) {
             (void) cudaGetLastError();
             continue;
         }
-        total[size_t(d)] = uint64_t(prop.totalGlobalMem);
+        total[size_t(d)]  = uint64_t(prop.totalGlobalMem);
+        is_uma[size_t(d)] = fn::arch_caps::is_unified_memory_apu(d);
         char buf[320];
-        std::snprintf(buf, sizeof(buf), "%s%d:%s %.1fGiB", gpus.empty() ? "" : ",", d, prop.name,
-                      double(prop.totalGlobalMem) / 1073741824.0);
+        std::snprintf(buf, sizeof(buf), "%s%d:%s %.1fGiB%s", gpus.empty() ? "" : ",", d, prop.name,
+                      double(prop.totalGlobalMem) / 1073741824.0, is_uma[size_t(d)] ? " [UMA]" : "");
         gpus += buf;
     }
+
+    const auto card_cap = [&](int32_t d) -> uint64_t {
+        uint64_t t = (d >= 0 && d < n_dev) ? total[size_t(d)] : 0;
+        if (c.device_cap_mib > 0) {
+            const uint64_t cap = uint64_t(c.device_cap_mib) << 20;
+            t = t > 0 ? std::min(t, cap) : cap;
+        }
+        return t;
+    };
 
     if (auto_on && core && n_dev == 1 && c.single_card < 0 && !c.cached_tp && c.split_layer == 0) {
         c.single_card = 0;
         why += " single_card=0 (one visible GPU);";
     }
     // SR1: one card with every routed expert resident (no expert cache) when the estimate fits the card: the weights
-    // the device holds (the GGUF's tensors less the host token table, the routed Q4_K down widened to Q5_K, the draft)
-    // + the KV and state at the context + the engine's workspace, against the card's total less a margin
+    // the device holds (the GGUF's tensors less the host token table, the draft) + the KV and state at the context +
+    // the engine's workspace, against the card's total less a margin
     std::string sr1_txt = "n/a";
     if (core && c.single_card >= 0) {
         // the KV resident would run (KV8-1: q8 unless bf16 is named; the host KV is never resident)
@@ -647,7 +1016,7 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         if (est < 0) {
             return false;
         }
-        const uint64_t t     = c.single_card < n_dev ? total[size_t(c.single_card)] : 0;
+        const uint64_t t     = card_cap(c.single_card);
         const bool     fits  = t > 0 && uint64_t(est) + sr1_margin_bytes <= t;
         char           buf[192];
         std::snprintf(buf, sizeof(buf), "%s est=%.2fGiB of %.1fGiB",
@@ -675,21 +1044,141 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
                             : " expert cache (the resident estimate does not fit the card);";
             }
         }
+        if (auto_on && c.single_resident == 0 && c.n_parallel_auto) {
+            const int32_t max_one_slots = c.kv_host ? 2 : 1;
+            if (p.n_parallel > max_one_slots) {
+                p.n_parallel = max_one_slots;
+                why += " n_parallel=" + std::to_string(max_one_slots) + " (single-card expert cache);";
+            }
+        }
     }
+    // 2-card resident TP fit check: when 2+ GPUs are visible and resident TP does not fit on card 0 or card 1
+    // (for example 2x 11 GB 1080 Ti with Qwen4-35B-A3B IQ4_NL), fall back to --fnfl-cached-tp automatically when
+    // eligible (-np 1 or auto -np, and not --fnfl-kv-format q8).
+    std::string tp_txt = "n/a";
+    if (core && c.single_card < 0 && c.split_layer == 0 && n_dev >= 2) {
+        if (c.cached_tp) {
+            tp_txt = "off (--fnfl-cached-tp)";
+            if (auto_on && c.n_parallel_auto && p.n_parallel > 1) {
+                p.n_parallel = 1;
+                why += " n_parallel=1 (--fnfl-cached-tp);";
+            }
+        } else {
+            const bool q8 = c.kv_format != "bf16" && !c.kv_host;
+            int64_t est[2] = {0, 0};
+            if (!core_device_estimate(p, g, q8, /*single_card=*/false, est, err)) {
+                return false;
+            }
+            const uint64_t cap0 = card_cap(0);
+            const uint64_t cap1 = card_cap(1);
+            auto cards_fit = [&](const int64_t e[2]) {
+                return cap0 > 0 && cap1 > 0 &&
+                       uint64_t(e[0]) + tp_margin_bytes <= cap0 &&
+                       uint64_t(e[1]) + tp_margin_bytes <= cap1;
+            };
+            bool fits = cards_fit(est);
+            // If -np was auto-defaulted to 4 and barely exceeds card VRAM, try resident TP with 1 slot first
+            // before dropping all the way to cached TP.
+            if (auto_on && !fits && c.n_parallel_auto && p.n_parallel > 1) {
+                fnfl_load_params p1 = p;
+                p1.n_parallel = 1;
+                int64_t est1[2] = {0, 0};
+                if (!core_device_estimate(p1, g, q8, /*single_card=*/false, est1, err)) {
+                    return false;
+                }
+                if (cards_fit(est1)) {
+                    p.n_parallel = 1;
+                    est[0] = est1[0];
+                    est[1] = est1[1];
+                    fits   = true;
+                    why += " n_parallel=1 (fits resident TP);";
+                }
+            }
+            const bool explicit_multi = p.n_parallel > 1 && !c.n_parallel_auto;
+#ifdef FNFL_HIP
+            const bool hip_no_cache = true;
+#else
+            const bool hip_no_cache = false;
+#endif
+            const char * mode = !auto_on ? "on (autoconfig off)"
+                              : fits     ? "on (auto)"
+                              : hip_no_cache        ? "on (HIP: no expert cache)"
+                              : explicit_multi      ? "on (n_parallel > 1)"
+                              : c.kv_format == "q8" ? "on (--fnfl-kv-format q8)"
+                                                    : "off (auto)";
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "%s est=%.2f/%.2fGiB of %.1f/%.1fGiB", mode,
+                          double(est[0]) / 1073741824.0, double(est[1]) / 1073741824.0,
+                          double(cap0) / 1073741824.0, double(cap1) / 1073741824.0);
+            tp_txt = buf;
+            if (auto_on && !fits) {
+                if (hip_no_cache) {
+                    std::fprintf(stderr,
+                                 "CHINOOK_PLAN: warning: resident TP estimate %.2f/%.2f GiB may not fit on %.1f/%.1f GiB cards; "
+                                 "lower -c%s or use a smaller quant (expert cache is not available on HIP)\n",
+                                 double(est[0]) / 1073741824.0, double(est[1]) / 1073741824.0,
+                                 double(cap0) / 1073741824.0, double(cap1) / 1073741824.0,
+                                 c.prompt_chunk_rows == 0 && fn::model::prompt_chunk_rows > 4096
+                                     ? ", pass --fnfl-prompt-chunk 4096,"
+                                     : "");
+                } else if (explicit_multi) {
+                    std::fprintf(stderr,
+                                 "CHINOOK_PLAN: warning: resident TP estimate %.2f/%.2f GiB may not fit on %.1f/%.1f GiB cards; "
+                                 "auto --fnfl-cached-tp requires -np 1 (or lower -c)\n",
+                                 double(est[0]) / 1073741824.0, double(est[1]) / 1073741824.0,
+                                 double(cap0) / 1073741824.0, double(cap1) / 1073741824.0);
+                } else if (c.kv_format == "q8") {
+                    std::fprintf(stderr,
+                                 "CHINOOK_PLAN: warning: resident TP estimate %.2f/%.2f GiB may not fit on %.1f/%.1f GiB cards; "
+                                 "auto --fnfl-cached-tp requires bf16 KV (drop --fnfl-kv-format q8 or lower -c)\n",
+                                 double(est[0]) / 1073741824.0, double(est[1]) / 1073741824.0,
+                                 double(cap0) / 1073741824.0, double(cap1) / 1073741824.0);
+                } else {
+                    c.cached_tp = true;
+                    why += " cached_tp (the resident TP estimate does not fit on the cards);";
+                    if (p.n_parallel > 1) {
+                        p.n_parallel = 1;
+                        why += " n_parallel=1 (cached_tp);";
+                    }
+                }
+            }
+        }
+    }
+    const bool spec_off = c.spec_d == 0;
     bool md_auto = false;
-    if (auto_on && g4 && p.draft_path.empty()) {
-        p.draft_path = find_gemma4_mtp(fs::path(p.model_path));
+    if (desc != nullptr && desc->single_slot_only && p.n_parallel > 1 && c.n_parallel_auto) {
+        p.n_parallel = 1;
+        why += " n_parallel=1 (auto, single-slot engine);";
+    }
+    if (auto_on && !spec_off && desc != nullptr && desc->find_sibling_draft &&
+        desc->draft != fn::draft_kind::sibling_dflash2 && p.draft_path.empty() &&
+        !env_is("CHINOOK_NO_AUTO_DRAFT", "1")) {
+        p.draft_path = desc->find_sibling_draft(p.model_path);
         md_auto      = !p.draft_path.empty();
-        if (md_auto) {
-            why += " -md sibling MTP found;";
+        if (md_auto && !desc->auto_draft_why.empty()) {
+            why += desc->auto_draft_why;
         }
     }
-    if (auto_on && ink2 && p.draft_path.empty() && !env_is("CHINOOK_NO_AUTO_DRAFT", "1")) {
-        p.draft_path = find_inkling2_dspark(fs::path(p.model_path));
-        md_auto      = !p.draft_path.empty();
-        if (md_auto) {
-            why += " -md sibling DSpark found;";
+    // Route -md / --model-draft pointing at a DFlash-2 GGUF (general.architecture == "dflash") into dflash2_path
+    if (!spec_off && c.dflash2_path.empty() && !p.draft_path.empty()) {
+        std::string darch;
+        if (fnfl_gguf_read_string(p.draft_path, "general.architecture", darch) && darch == "dflash") {
+            c.dflash2_path = p.draft_path;
+            p.draft_path.clear();
+            why += " -md routed to DFlash-2 GGUF;";
         }
+    }
+    if (auto_on && !spec_off && desc != nullptr && desc->find_sibling_draft &&
+        desc->draft == fn::draft_kind::sibling_dflash2 && c.dflash2_path.empty() &&
+        !env_is("CHINOOK_NO_AUTO_DRAFT", "1")) {
+        c.dflash2_path = desc->find_sibling_draft(p.model_path);
+        md_auto        = !c.dflash2_path.empty();
+        if (md_auto && !desc->auto_draft_why.empty()) {
+            why += desc->auto_draft_why;
+        }
+    }
+    if (desc != nullptr && desc->autoconfig_hook) {
+        desc->autoconfig_hook(p, why);
     }
     // CPU vision (0 GiB VRAM) from a sibling projector: the core engine on resident TP, one box
     bool mmproj_auto = false;
@@ -704,54 +1193,99 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
             why += " mmproj-BF16.gguf sibling, CPU vision;";
         }
     }
-    if (auto_on && !c.spec_d_explicit) {
+    if (auto_on && desc != nullptr && desc->find_sibling_mmproj && c.mmproj.empty() &&
+        !env_is("CHINOOK_NO_AUTO_MMPROJ", "1")) {
+        const std::string mp = desc->find_sibling_mmproj(p.model_path);
+        if (!mp.empty()) {
+            c.mmproj      = mp;
+            c.vision_host = true;
+            mmproj_auto   = true;
+            if (!desc->auto_mmproj_why.empty()) {
+                why += desc->auto_mmproj_why;
+            }
+        }
+    }
+    const bool cached_core = core && ((c.single_card >= 0 && c.single_resident != 1) || c.cached_tp);
 #ifdef FNFL_HIP
-        const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 4)
-                             : (ink2 && !p.draft_path.empty()) ? 3
-                             : (q35 || q35m) ? 3
-                             : core ? 4
-                                    : c.spec_d;
+    constexpr bool k_is_hip = true;
 #else
-        const int32_t d = g4 ? (p.draft_path.empty() ? c.spec_d : 3)
-                             : (ink2 && !p.draft_path.empty()) ? 4
-                             : (q35 || q35m) ? 4
-                                             : c.spec_d;
+    constexpr bool k_is_hip = false;
 #endif
+    if (auto_on && !c.spec_d_explicit) {
+        int32_t d = c.spec_d;
+        if (desc != nullptr) {
+            const int32_t dd = desc->default_spec_d(k_is_hip);
+            if (dd > 0 && (!desc->default_spec_d_requires_draft || !p.draft_path.empty())) {
+                d = dd;
+            }
+        } else if (core && fn::n_layer == 40) {
+            d = cached_core ? 2 : (k_is_hip ? 4 : 3);
+        }
         if (d != c.spec_d) {
             c.spec_d = d;
             why += " spec_d per arch/backend;";
+        } else if (cached_core && fn::n_layer == 40) {
+            why += " spec_d=2 (expert cache);";
         }
     }
-    // qwen35 / qwen35moe + --fnfl-dflash2: the engine drafts a whole block (spec_d = k_dflash2_spec_d) unless
-    // --fnfl-spec-d is explicit, with or without the autoconfig; the plan reports the depth that runs
-    const bool spec_d_df2 = (q35 || q35m) && !c.dflash2_path.empty() && !c.spec_d_explicit;
-    const int32_t df2_d = q35m ? fn::qwen35moe::k_dflash2_spec_d : fn::qwen35::k_dflash2_spec_d;
-    if (spec_d_df2 && c.spec_d != df2_d) {
+    bool adaptive_d_auto = false;
+    const bool has_spec_draft = !spec_off && (
+        (core && (!p.draft_path.empty() || fn::n_layer == 40)) ||
+        (desc != nullptr && desc->has_spec_draft && desc->has_spec_draft(p)));
+    const bool df2_tau_active = !c.dflash2_path.empty() && !c.hybrid && c.dflash2_tau != 0.0f;
+    if (spec_off) {
+        c.adaptive_d = false;
+    } else if (auto_on && has_spec_draft && !c.adaptive_d_explicit && !c.adaptive_d && !df2_tau_active) {
+        c.adaptive_d    = true;
+        adaptive_d_auto = true;
+        why += cached_core ? " adaptive_d (expert cache);" : " adaptive_d (auto);";
+    }
+    // DFlash-2 capable standalone engines draft a whole block (spec_d = desc->dflash2_spec_d) unless --fnfl-spec-d is
+    // explicit; --spec-draft-n-max resolves here per architecture without regressing Qwen4.
+    const int32_t df2_d = desc != nullptr ? desc->dflash2_spec_d : 0;
+    const bool spec_d_df2 = !spec_off && df2_d > 0 && !c.dflash2_path.empty() && !c.spec_d_explicit;
+    if (!c.spec_d_explicit && c.spec_draft_n_max >= 0 && df2_d > 0 &&
+        (desc->spec_draft_n_max_always || !c.dflash2_path.empty())) {
+        c.spec_d          = std::min(df2_d, c.spec_draft_n_max);
+        c.spec_d_explicit = true;
+        why += " spec_d from --spec-draft-n-max;";
+    } else if (spec_d_df2 && c.spec_d != df2_d) {
         c.spec_d = df2_d;
         why += " spec_d per dflash2 block;";
     }
     const bool lookup_env = std::getenv("FNFL_LOOKUP") != nullptr;
     bool lookup_auto = false;
-    if (auto_on && c.lookup < 0 && !lookup_env && (core || q35 || q35m || g4 || glm4 || bm3 || ink2)) {
+    if (spec_off && c.lookup < 0 && !lookup_env) {
+        c.lookup = 0;
+    } else if (auto_on && !spec_off && c.lookup < 0 && !lookup_env &&
+               (core || (desc != nullptr && desc->supports_lookup))) {
         c.lookup    = 6;
         lookup_auto = true;
     }
-    // qwen35 on 16 GB cards: the untied token_embd to pinned host RAM when the weights take over 65% of a card
+    if (!c.symbolic_draft && env_is("CHINOOK_SYMBOLIC_DRAFT", "1")) {
+        c.symbolic_draft = true;
+    }
+    // Standalone engines supporting --fnfl-host-embd on 16 GB cards: keep untied token_embd in pinned host RAM
+    // when the weights take over 65% of a card
     bool embd_auto = false;
     bool embd_env  = false; // CHINOOK_HOST_EMBD=1: an explicit request through the environment
-    if (auto_on && q35 && !c.host_embd && !env_is("CHINOOK_HOST_EMBD", "0")) {
+    if (auto_on && supports_host_embd && !c.host_embd && !env_is("CHINOOK_HOST_EMBD", "0")) {
         const int32_t n_cards = c.single_card >= 0 ? 1 : std::max(1, std::min(2, n_dev));
         const uint64_t per_card = g.size / uint64_t(n_cards);
         uint64_t min_total = 0; // the smallest card the engine uses (0: unknown)
+        bool     any_uma   = false;
         for (int32_t k = 0; k < n_cards; k++) {
             const int32_t d = c.single_card >= 0 ? c.single_card : k;
             const uint64_t t = d < n_dev ? total[size_t(d)] : 0;
             min_total = t == 0 ? min_total : min_total == 0 ? t : std::min(min_total, t);
+            if (d >= 0 && d < n_dev && is_uma[size_t(d)]) {
+                any_uma = true;
+            }
         }
         if (env_is("CHINOOK_HOST_EMBD", "1")) {
             c.host_embd = embd_auto = embd_env = true;
             why += " host_embd (CHINOOK_HOST_EMBD=1);";
-        } else if (min_total > 0 && min_total <= (16ull << 30) && double(per_card) > 0.65 * double(min_total)) {
+        } else if (!any_uma && min_total > 0 && min_total <= (16ull << 30) && double(per_card) > 0.65 * double(min_total)) {
             c.host_embd = embd_auto = true;
             char buf[160];
             std::snprintf(buf, sizeof(buf), " host_embd (%.1f GiB weights/card > 65%% of %.1f GiB: KV headroom);",
@@ -782,13 +1316,13 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         host_need += mib;
         host_what += std::string(" + ") + what + " " + std::to_string(mib) + " MiB";
     };
-    if (q35 && c.host_embd && (!embd_auto || embd_env)) {
+    if (supports_host_embd && c.host_embd && (!embd_auto || embd_env)) {
         add_need(need_embd, embd_env ? "host_embd (CHINOOK_HOST_EMBD=1)" : "--fnfl-host-embd");
     }
     if (!mmproj_auto && !c.mmproj.empty() && c.vision_host) {
         add_need(need_mmproj, "CPU vision (--mmproj, --fnfl-vision-host)");
     }
-    if (!c.dflash2_path.empty()) {
+    if (!spec_off && !c.dflash2_path.empty()) {
         add_need(need_dflash2, "--fnfl-dflash2 selector");
     }
     // ADM2: the expert cache's pinned backing and held native pages (the core engine's single card and cached TP)
@@ -799,6 +1333,16 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
         }
         add_need((backing + (1 << 20) - 1) >> 20, "expert cache backing (pinned)");
         add_need((native + (1 << 20) - 1) >> 20, "expert native pages (held)");
+    }
+    // PN1: --fnfl-ple-table full pins the entire host PLE table in RAM via cudaHostRegister (up to ~38.15 GiB for Qwen4 BF16)
+    if (core && c.ple_table == "full") {
+        fn::runtime::ple_params pp;
+        if (!fn::runtime::read_ple_params(p.model_path, pp, err, c.ple_gguf)) {
+            err = "PLE: " + err;
+            return false;
+        }
+        const int64_t ple_bytes = pp.table_rows * int64_t(pp.row_bytes);
+        add_need((ple_bytes + (1 << 20) - 1) >> 20, "--fnfl-ple-table full (pinned PLE)");
     }
     {
         std::string amsg;
@@ -836,14 +1380,85 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     host_txt += " host_need=" + std::to_string(host_need) + "MiB host_reserve=" + std::to_string(host_reserve) +
                 "MiB" + (host_admit ? "" : " host_admit=off");
 
-    const char * engine = q35 ? "qwen35" : q35m ? "qwen35moe" : g4 ? "gemma4" : glm4 ? "glm4moe" :
-                          bm3 ? "bailingmoe3" : ink2 ? g.arch.c_str() : !core ? "unsupported" :
-                          c.single_card >= 0 ? (c.single_resident == 1 ? "core single-card resident" : "core single-card") : c.cached_tp ? "core cached-TP" :
-                          c.split_layer != 0 ? "core split" : "core resident-TP";
+    // Chinook VRAM admission (standalone engines): refuse a launch whose weight floor per card (see
+    // standalone_weight_floor) plus vram_floor_bytes is over the smallest card it uses (total memory, capped by
+    // --fnfl-device-cap-mib). The card count matches the engines' loaders: --fnfl-single-card N runs on card N, else
+    // cards 0 and 1 when 2+ are visible, else card 0. UMA APUs share system RAM and are not checked.
+    // CHINOOK_VRAM_ADMIT=0 turns it off
+    std::string vram_txt;
+    std::string vram_err;
+    if (desc != nullptr && n_dev > 0 && !env_is("CHINOOK_VRAM_ADMIT", "0")) {
+        const int32_t n_cards   = c.single_card >= 0 ? 1 : (n_dev >= 2 ? 2 : 1);
+        const int32_t first     = c.single_card >= 0 ? c.single_card : 0;
+        uint64_t      cap       = 0;
+        bool          any_uma   = false;
+        for (int32_t k = 0; k < n_cards; k++) {
+            const int32_t  d = first + k;
+            const uint64_t t = d < n_dev ? card_cap(d) : 0;
+            cap              = k == 0 ? t : std::min(cap, t);
+            any_uma          = any_uma || (d < n_dev && is_uma[size_t(d)]);
+        }
+        if (cap > 0 && !any_uma) {
+            int64_t wb = standalone_weight_floor(p.model_path, g.arch, desc->vram_skip_experts, /*trunk_only=*/true, err);
+            if (wb < 0) {
+                return false;
+            }
+            if (!spec_off && !p.draft_path.empty() && p.draft_path != p.model_path) {
+                fnfl_gguf_meta dg;
+                std::string    derr;
+                if (fnfl_gguf_read_meta(p.draft_path, dg, derr)) {
+                    const int64_t db = standalone_weight_floor(p.draft_path, dg.arch, desc->vram_skip_experts,
+                                                               /*trunk_only=*/false, derr);
+                    wb += db > 0 ? db : 0;
+                }
+            }
+            const int64_t per_card = (wb + n_cards - 1) / n_cards + vram_floor_bytes;
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "est>=%.2fGiB/card (weights %.2f + floor %.2f) of %.1fGiB on %d card(s)",
+                          double(per_card) / 1073741824.0, double(per_card - vram_floor_bytes) / 1073741824.0,
+                          double(vram_floor_bytes) / 1073741824.0, double(cap) / 1073741824.0, n_cards);
+            vram_txt = buf;
+            if (uint64_t(per_card) > cap) {
+                std::string fix;
+                if (c.single_card >= 0 && n_dev >= 2) {
+                    fix += "drop --fnfl-single-card to split over 2 cards, ";
+                }
+                fix += "use a smaller quant, ";
+                if (supports_host_embd && !c.host_embd) {
+                    fix += "pass --fnfl-host-embd, ";
+                }
+                if (c.device_cap_mib > 0) {
+                    fix += "raise --fnfl-device-cap-mib, ";
+                }
+                char msg[384];
+                std::snprintf(msg, sizeof(msg),
+                              "Chinook VRAM admission refused the launch: %s on %d GPU%s needs at least %.2f GiB per "
+                              "card (weights %.2f GiB + %.2f GiB floor, before KV) but %s %.1f GiB; ",
+                              g.arch.c_str(), n_cards, n_cards == 1 ? "" : "s", double(per_card) / 1073741824.0,
+                              double(per_card - vram_floor_bytes) / 1073741824.0,
+                              double(vram_floor_bytes) / 1073741824.0,
+                              n_cards == 1 ? "the card has" : "the smallest card has", double(cap) / 1073741824.0);
+                vram_err = std::string(msg) + fix + "or set CHINOOK_VRAM_ADMIT=0 to load anyway";
+            }
+        }
+    }
+    if (!vram_err.empty() && !env_is("CHINOOK_EXPLAIN", "1")) {
+        err = vram_err;
+        return false;
+    }
+
+    const std::string engine_str =
+        desc != nullptr ? (!desc->plan_name.empty() ? desc->plan_name : g.arch)
+        : !core ? std::string("unsupported")
+        : c.single_card >= 0 ? std::string(c.single_resident == 1 ? "core single-card resident" : "core single-card")
+        : c.cached_tp ? std::string("core cached-TP")
+        : c.split_layer != 0 ? std::string("core split")
+        : std::string("core resident-TP");
+    const char * engine = engine_str.c_str();
     std::string subset = c.draft_subset;
     if (no_mtp_subset) {
         subset = "n/a";
-    } else if (subset == "none") {
+    } else if (spec_off || subset == "none") {
         subset = "off";
     } else if (subset.empty()) {
         subset = resolve_default_subset(/*allow_empty=*/!core);
@@ -851,20 +1466,36 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
     }
     std::string lookup_txt = c.lookup >= 0 ? std::to_string(c.lookup) + (lookup_auto ? " (auto)" : " (explicit)")
                                            : std::string(lookup_env ? "FNFL_LOOKUP" : "engine default");
+    std::string lora_txt = p.lora_adapters.empty() ? "none" : std::to_string(p.lora_adapters.size());
+    std::string chunk_txt = "n/a";
+    if (core) {
+        const int32_t rc = fn::model::resolve_prompt_chunk_rows(c.prompt_chunk_rows, c.single_card >= 0, cached_core);
+        chunk_txt        = std::to_string(rc) +
+                    (c.prompt_chunk_rows > 0 ? " (explicit)"
+                     : rc != fn::model::prompt_chunk_rows ? " (FNFL_SINGLE_CHUNK)"
+                                                          : " (default)");
+    }
     std::fprintf(stderr,
-                 "CHINOOK_PLAN: gpus=%d [%s] arch=%s ftype=%s size=%.1fGiB engine=%s%s spec_d=%d (%s) lookup=%s "
-                 "host_embd=%s md=%s%s mmproj=%s%s draft_subset=%s single_resident=%s host_avail=%s autoconfig=%s\n",
+                 "CHINOOK_PLAN: gpus=%d [%s] arch=%s ftype=%s size=%.1fGiB engine=%s%s spec_d=%d (%s) adaptive_d=%s lookup=%s "
+                 "host_embd=%s prompt_chunk=%s md=%s%s mmproj=%s%s lora=%s draft_subset=%s single_resident=%s resident_tp=%s host_avail=%s autoconfig=%s\n",
                  n_dev, gpus.c_str(), g.arch.c_str(), g.format_name.c_str(), double(g.size) / 1073741824.0, engine,
                  c.single_card >= 0 ? (" card " + std::to_string(c.single_card)).c_str() : "", c.spec_d,
-                 c.spec_d_explicit ? "explicit" : spec_d_df2 ? "auto: dflash2" : auto_on ? "auto" : "default",
+                 spec_off ? "off" : c.spec_d_explicit ? "explicit" : spec_d_df2 ? "auto: dflash2" : auto_on ? "auto" : "default",
+                 c.adaptive_d ? (adaptive_d_auto ? "on (auto)" : "on") : "off",
                  lookup_txt.c_str(),
                  c.host_embd ? (embd_auto ? "on (auto)" : "on") : "off",
-                 p.draft_path.empty() ? (no_mtp_subset ? "none" : "bundled/none") : p.draft_path.c_str(),
+                 chunk_txt.c_str(),
+                 spec_off ? "off" : p.draft_path.empty() ? (no_mtp_subset ? "none" : "bundled/none") : p.draft_path.c_str(),
                  md_auto ? " (auto)" : "",
                  c.mmproj.empty() ? "none" : c.mmproj.c_str(), mmproj_auto ? " (auto, vision_host)" : "",
-                 subset.c_str(), sr1_txt.c_str(), host_txt.c_str(), auto_on ? "on" : "off");
+                 lora_txt.c_str(),
+                 subset.c_str(), sr1_txt.c_str(), tp_txt.c_str(), host_txt.c_str(), auto_on ? "on" : "off");
     if (env_is("CHINOOK_EXPLAIN", "1")) {
         std::fprintf(stderr, "CHINOOK_EXPLAIN: auto changes:%s\n", why.empty() ? " none" : why.c_str());
+        if (!vram_txt.empty()) {
+            std::fprintf(stderr, "CHINOOK_EXPLAIN: vram admission: %s\n",
+                         vram_err.empty() ? vram_txt.c_str() : vram_err.c_str());
+        }
         std::fprintf(stderr, "CHINOOK_EXPLAIN: dry run, exiting before any weight is loaded\n");
         std::fflush(stderr);
         std::exit(0);
@@ -875,8 +1506,83 @@ bool chinook_autoconfig(fnfl_load_params & p, std::string & err) {
 } // namespace
 
 static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_meta & meta, std::string & err) {
+    fn::register_builtin_engines();
     // refused before anything is read or loaded. MU1: 2..4 slots on resident TP (Config A); the expert-cached
-    // configurations and the host KV serve one slot
+    if (params.config.dflash2_far_cap > 0 && params.config.dflash2_retrieve == 0) {
+        err = "FNFL: --fnfl-dflash2-far-cap requires --fnfl-dflash2-retrieve > 0";
+        return nullptr;
+    }
+    fnfl_gguf_meta g;
+    if (!fnfl_gguf_read_meta(params.model_path, g, err, params.config.ple_gguf)) {
+        return nullptr;
+    }
+    if (!params.config.ple_gguf.empty() && g.arch != fn::arch) {
+        err = "FNFL: --fnfl-ple-gguf is only supported on " + std::string(fn::arch) +
+              " models (this model arch is " + g.arch + ")";
+        return nullptr;
+    }
+    if (params.config.route_norm_k > 0 && g.arch != fn::arch) {
+        err = "FNFL: --fnfl-route-norm-k is only supported on " + std::string(fn::arch) +
+              " models (this model arch is " + g.arch + ")";
+        return nullptr;
+    }
+    if (params.config.prompt_chunk_rows != 0 && g.arch == fn::arch) {
+        if (!fn::model::valid_prompt_chunk_rows(params.config.prompt_chunk_rows)) {
+            err = "FNFL: --fnfl-prompt-chunk must be " + std::to_string(fn::model::min_prompt_chunk_rows) + ".." +
+                  std::to_string(fn::model::prompt_chunk_rows) + " in multiples of 256";
+            return nullptr;
+        }
+        if (params.config.split_layer != 0) {
+            err = "FNFL: --fnfl-prompt-chunk is not supported with --fnfl-split-layer";
+            return nullptr;
+        }
+    }
+    const std::shared_ptr<const fn::engine_descriptor> desc = (g.arch == fn::arch) ? nullptr : fn::find_engine(g.arch);
+    const bool has_rope_cli = (!params.config.rope_scale.empty() && params.config.rope_scale != "none") ||
+                              params.config.rope_factor > 0.0f || params.config.rope_orig_ctx > 0 ||
+                              params.config.rope_dca_chunk > 0 || params.config.rope_dca_local >= 0;
+    if (has_rope_cli && !(desc != nullptr && desc->supports_rope_cli)) {
+        err = "FNFL: --fnfl-rope-* flags are only supported on qwen35 models (this model arch is " + g.arch + ")";
+        return nullptr;
+    }
+    if (desc != nullptr) {
+        if (!fn::check_engine_available(*desc, err)) {
+            return nullptr;
+        }
+        if (!params.lora_adapters.empty() && !desc->supports_lora) {
+            err = !desc->lora_refusal.empty()
+                      ? desc->lora_refusal
+                      : (desc->err_prefix + ": LoRA adapters (--lora) are not yet supported on " + desc->err_prefix);
+            return nullptr;
+        }
+        if (desc->single_slot_only && desc->reject_explicit_multi_slot && params.n_parallel != 1) {
+            err = desc->err_prefix + ": the " + desc->display_name +
+                  " engine serves one slot (-np 1); the slot count is " + std::to_string(params.n_parallel);
+            return nullptr;
+        }
+        fnfl_load_params ext_params = params;
+        if (desc->uses_draft_subset) {
+            if (params.config.spec_d == 0 || ext_params.config.draft_subset == "none") {
+                ext_params.config.draft_subset.clear();
+            } else if (ext_params.config.draft_subset.empty()) {
+                ext_params.config.draft_subset = resolve_default_subset(/*allow_empty=*/true);
+            }
+        }
+        auto * eng = new fnfl_engine();
+        eng->desc  = desc;
+        eng->ext   = desc->create();
+        if (eng->ext == nullptr) {
+            err = desc->err_prefix + ": failed to construct engine";
+            delete eng;
+            return nullptr;
+        }
+        if (!eng->ext->load(ext_params, meta, err)) {
+            delete eng;
+            return nullptr;
+        }
+        return eng;
+    }
+    // Core Qwen4 / Flash-Next engine checks (split-layer, single-resident, expert-cache, KV format)
     const bool cached_cfg = params.config.single_card >= 0 || params.config.cached_tp || params.config.kv_host;
     // MS1: one card with the experts resident pools its slots' KV like resident TP (MU1)
     const bool pooled_one = params.config.single_card >= 0 && params.config.single_resident == 1 &&
@@ -887,6 +1593,11 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         err = "--fnfl-split-layer is 2 .. " + std::to_string(fn::n_layer - 1) +
               " on resident TP (not with --fnfl-single-card, --fnfl-cached-tp or --fnfl-kv-host); it is " +
               std::to_string(split_k);
+        return nullptr;
+    }
+    if (split_k != 0 && params.config.route_norm_k > 0) {
+        err = "--fnfl-route-norm-k is not supported with --fnfl-split-layer (follower stage does not propagate "
+              "router norm calibration)";
         return nullptr;
     }
     const int32_t max_slots = split_k != 0 ? fn::runtime::max_split_slots : 4;
@@ -938,101 +1649,6 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         return nullptr;
     }
     const bool kv_q8 = kvc.q8;
-    fnfl_gguf_meta g;
-    if (!fnfl_gguf_read_meta(params.model_path, g, err)) {
-        return nullptr;
-    }
-    if (g.arch == "qwen35") {
-        fnfl_load_params q35_params = params;
-        if (q35_params.config.draft_subset == "none") {
-            q35_params.config.draft_subset.clear();
-        } else if (q35_params.config.draft_subset.empty()) {
-            q35_params.config.draft_subset = resolve_default_subset(/*allow_empty=*/true);
-        }
-        auto * eng = new fnfl_engine();
-        eng->q35 = std::make_unique<fn::qwen35::engine>();
-        if (!eng->q35->load(q35_params, meta, err)) {
-            delete eng;
-            return nullptr;
-        }
-        return eng;
-    }
-    if (g.arch == "qwen35moe") {
-        if (params.n_parallel != 1) {
-            err = "qwen35moe: the Qwen3.5/3.6 MoE engine serves one slot (-np 1); the slot count is " +
-                  std::to_string(params.n_parallel);
-            return nullptr;
-        }
-        fnfl_load_params q35m_params = params;
-        if (q35m_params.config.draft_subset == "none") {
-            q35m_params.config.draft_subset.clear();
-        } else if (q35m_params.config.draft_subset.empty()) {
-            q35m_params.config.draft_subset = resolve_default_subset(/*allow_empty=*/true);
-        }
-        auto * eng = new fnfl_engine();
-        eng->q35m = std::make_unique<fn::qwen35moe::engine>();
-        if (!eng->q35m->load(q35m_params, meta, err)) {
-            delete eng;
-            return nullptr;
-        }
-        return eng;
-    }
-    if (g.arch == "gemma4") {
-        if (params.n_parallel != 1) {
-            err = "gemma4: the Gemma 4 engine serves one slot (-np 1); the slot count is " +
-                  std::to_string(params.n_parallel);
-            return nullptr;
-        }
-        auto * eng = new fnfl_engine();
-        eng->g4 = std::make_unique<fn::gemma4::engine>();
-        if (!eng->g4->load(params, meta, err)) {
-            delete eng;
-            return nullptr;
-        }
-        return eng;
-    }
-    if (g.arch == "glm4moe") {
-        if (params.n_parallel != 1) {
-            err = "glm4moe: the GLM-4.5 MoE engine serves one slot (-np 1); the slot count is " +
-                  std::to_string(params.n_parallel);
-            return nullptr;
-        }
-        auto * eng = new fnfl_engine();
-        eng->glm4 = std::make_unique<fn::glm4moe::engine>();
-        if (!eng->glm4->load(params, meta, err)) {
-            delete eng;
-            return nullptr;
-        }
-        return eng;
-    }
-    if (g.arch == "bailingmoe3") {
-        if (params.n_parallel != 1) {
-            err = "bailingmoe3: the BailingMoE3 engine serves one slot (-np 1); the slot count is " +
-                  std::to_string(params.n_parallel);
-            return nullptr;
-        }
-        auto * eng = new fnfl_engine();
-        eng->bm3 = std::make_unique<fn::bailingmoe3::engine>();
-        if (!eng->bm3->load(params, meta, err)) {
-            delete eng;
-            return nullptr;
-        }
-        return eng;
-    }
-    if (g.arch == "inkling2" || g.arch == "inkling2_loop") {
-        if (params.n_parallel != 1) {
-            err = "inkling2: the Inkling 2 engine serves one slot (-np 1); the slot count is " +
-                  std::to_string(params.n_parallel);
-            return nullptr;
-        }
-        auto * eng = new fnfl_engine();
-        eng->ink2 = std::make_unique<fn::inkling2::engine>();
-        if (!eng->ink2->load(params, meta, err)) {
-            delete eng;
-            return nullptr;
-        }
-        return eng;
-    }
     err = check_shapes(g);
     if (!err.empty()) {
         return nullptr;
@@ -1125,10 +1741,12 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
 
     fn::runtime::engine_config c;
     c.model_path = params.model_path;
+    c.ple_gguf   = params.config.ple_gguf;
     const int32_t one = params.config.single_card;
     // SR1: one card with the routed experts resident (both logical cards on the device, no expert cache)
     const bool resident_one = one >= 0 && params.config.single_resident == 1;
     meta.single_resident    = resident_one;
+    meta.adaptive_d         = params.config.adaptive_d;
     const bool cached = (one >= 0 && !resident_one) || params.config.cached_tp;
     // ME3: the settings table (fn/cache_settings.h), as the driver parses it, read back at startup
     fn::settings::values sv;
@@ -1144,8 +1762,40 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         c.joint_router_tc = false;
         fprintf(stderr, "FNFL: joint router on the lone (bitwise) launch (FNFL_JOINT_ROUTER_TC=0)\n");
     }
+    fn::dense::set_route_norm_k(params.config.route_norm_k);
+    if (fn::dense::route_norm_k() > 0) {
+        fprintf(stderr, "FNFL: routed top-k %d (trained %d); --fnfl-route-norm-k %d: Eq. 4 token_alpha, weights p_i / "
+                        "sum(top-%d p)\n", fn::dense::route_used, fn::n_expert_used_train, fn::dense::route_norm_k(),
+                fn::dense::route_norm_k());
+        if (fn::dense::route_norm_k() != fn::n_expert_used_train) {
+            fprintf(stderr, "FNFL: warning: --fnfl-route-norm-k %d differs from checkpoint trained top-k %d\n",
+                    fn::dense::route_norm_k(), fn::n_expert_used_train);
+        }
+    } else {
+        fprintf(stderr, "FNFL: routed top-k %d (trained %d)%s\n", fn::dense::route_used, fn::n_expert_used_train,
+                params.config.route_norm_k > 0 ? "; --fnfl-route-norm-k at or above the routed top-k: off" : "");
+    }
+    if (params.config.deterministic) {
+        c.joint_router_tc = false;
+        if (cached) {
+            sv.split_fixed      = 1.0;
+            sv.split_auto       = 0;
+            sv.prompt_cpu_share = 0.0;
+            fprintf(stderr,
+                    "FNFL: deterministic mode (--fnfl-deterministic): GPU-only expert misses "
+                    "(split_fixed=1, prompt_cpu_share=0), lone joint router\n");
+        } else {
+            fprintf(stderr, "FNFL: deterministic mode (--fnfl-deterministic): lone joint router\n");
+        }
+    }
+    const int32_t resolved_chunk =
+        fn::model::resolve_prompt_chunk_rows(params.config.prompt_chunk_rows, one >= 0, cached);
     c.short_read = cached ? sv.short_read : 0;
-    c.prompt_chunk = std::min(sv.prompt_chunk, fn::model::prompt_chunk_rows);
+    if (cached && sv.prompt_chunk > resolved_chunk) {
+        fprintf(stderr, "FNFL: clamping --fnfl-expert-prompt-chunk %d to --fnfl-prompt-chunk %d\n",
+                sv.prompt_chunk, resolved_chunk);
+    }
+    c.prompt_chunk = std::min(sv.prompt_chunk, resolved_chunk);
     if (cached) { // ME1: one device or cached TP, the routed experts from the expert cache
         const fnfl_config cf = params.config;
         c.experts = [cf, sv](fn::model::model & mm, const fn::model::service_hook & hook,
@@ -1155,7 +1805,7 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             fn::runtime::apply_settings(sv, o);
             o.pool_bytes = cf.expert_pool_mib >= 0 ? int64_t(cf.expert_pool_mib) << 20 : -1;
             o.device_cap_bytes = cf.device_cap_mib >= 0 ? int64_t(cf.device_cap_mib) << 20 : -1;
-            o.cpu_workers = cf.expert_cpu;
+            o.cpu_workers = (cf.deterministic && cf.expert_cpu < 0 && o.worker_cpus.empty()) ? 0 : cf.expert_cpu;
             o.profile = cf.expert_profile;
             o.profile_save = cf.expert_profile_save;
             o.swap_overlap = cf.expert_swap_overlap;
@@ -1171,7 +1821,8 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         };
     }
     c.n_ctx_slot = meta.n_ctx_slot;
-    c.draft.on = params.config.dflash2_path.empty();
+    const bool mtp_on = params.config.spec_d > 0 && (params.config.dflash2_path.empty() || params.config.hybrid);
+    c.draft.on = mtp_on;
     // SP2's switch: dense (DA-TC) unless the server names sparse
     c.draft.attention = params.config.draft_attention.empty() ? "dense" : params.config.draft_attention;
     c.spec_d = params.config.spec_d;
@@ -1184,10 +1835,14 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     c.dflash2_tau       = params.config.dflash2_tau;
     c.mtp_tau           = params.config.mtp_tau;
     c.dflash2_retrieve  = params.config.dflash2_retrieve;
+    c.dflash2_far_cap   = params.config.dflash2_far_cap;
     c.hybrid            = params.config.hybrid;
+    c.symbolic_draft    = params.config.symbolic_draft || env_is("CHINOOK_SYMBOLIC_DRAFT", "1");
+    c.symbolic_tok.token_to_piece = params.tokenizer.token_to_piece;
+    c.symbolic_tok.encode         = params.tokenizer.encode;
     c.small_read_rows = params.config.small_read_rows;  // MUP1
     c.draft.subset = params.config.draft_subset.empty()
-                         ? resolve_default_subset(/*allow_empty=*/false)
+                         ? resolve_default_subset(/*allow_empty=*/!mtp_on)
                          : params.config.draft_subset;
     c.eog = params.eog_ids;
     for (const int32_t id : params.config.test_eog) {
@@ -1200,11 +1855,20 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     c.top_k = params.top_k;
     c.top_p = params.top_p;
     c.min_p = params.min_p;
+    c.penalty_last_n = (params.penalty_last_n > 0 && c.n_ctx_slot > 0 && params.penalty_last_n > c.n_ctx_slot)
+                           ? c.n_ctx_slot
+                           : params.penalty_last_n;
+    c.penalty_repeat = params.penalty_repeat;
+    c.penalty_freq = params.penalty_freq;
+    c.penalty_present = params.penalty_present;
     c.log_steps = params.config.check_state;
 
     fn::loader::load_params lp;
-    lp.model_path = params.model_path;
-    lp.draft_path = params.draft_path;
+    lp.model_path    = params.model_path;
+    lp.draft_path    = params.draft_path;
+    lp.ple_gguf      = params.config.ple_gguf;
+    lp.lora_adapters = params.lora_adapters;
+    lp.skip_draft    = !mtp_on;
     if (one >= 0) {
         lp.device[0] = one;
         lp.device[1] = one;
@@ -1216,9 +1880,18 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     lp.vision_host_slice   = params.config.vision_host_slice;   // VISH
     lp.vision_host_cpus    = params.config.vision_host_cpus;    // VISH
     lp.vision_host_f16     = params.config.vision_host_f16;     // VISH
+    lp.vision_host_cache_mb = params.config.vision_host_cache_mb; // VISH
     lp.n_slots = params.n_parallel; // MU1
+    lp.prompt_chunk_rows = params.config.prompt_chunk_rows;
     lp.kv_window = sv.kv_window; // ME3: --fnfl-kv-window
     lp.kv_q8 = kv_q8;            // KV8
+    if (params.config.qsa_cert) {
+        fn::qsa::set_cert_enabled(true);
+    }
+    lp.qsa_cert = fn::qsa::cert_enabled(); // Feature #13: --fnfl-qsa-cert / CHINOOK_QSA_CERT=1
+    if (lp.qsa_cert) {
+        fprintf(stderr, "FNFL: --fnfl-qsa-cert on (SYM_INT8 + seeded 16-subset certified exact QSA rejection)\n");
+    }
     lp.pool_cells = pool_cells;
     lp.mmproj       = params.config.mmproj;  // VIS1 Stage B
     c.mmproj        = params.config.mmproj;
@@ -1239,6 +1912,10 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     fprintf(stderr, "FNFL: --fnfl-kv-format %s%s\n", kvc.line.c_str(),
             kv_q8 ? "; KV8: int8 K and V codes, an FP16 scale a group of 64; the draft KV and index keys BF16/F16"
                   : "");
+    fprintf(stderr, "FNFL: --fnfl-prompt-chunk %d%s\n", resolved_chunk,
+            params.config.prompt_chunk_rows > 0 ? ""
+            : resolved_chunk != fn::model::prompt_chunk_rows ? " (FNFL_SINGLE_CHUNK)"
+                                                             : " (default)");
     if (!params.config.ple_table.empty() && !fn::runtime::ple_residency_parse(params.config.ple_table, lp.ple_table)) {
         err = "--fnfl-ple-table is lazy or full, not '" + params.config.ple_table + "'";
         return nullptr;
@@ -1266,6 +1943,9 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
     }
     fprintf(stderr, "FNFL: --fnfl-lookup %d (lookup drafts: %s)\n", fn::runtime::lookup_min_match(),
             fn::runtime::lookup_min_match() > 0 ? "on" : "off");
+    fprintf(stderr, "FNFL: --fnfl-symbolic-draft %s (W<=7 symbolic refactor drafter; tokenizer %s)\n",
+            c.symbolic_draft ? "on" : "off (default)",
+            c.symbolic_tok.valid() ? "ready" : "none");
     fn::model::graph_copy_skip(params.config.graph_copy_skip);
 #ifdef FNFL_HIP
     // ROCm does not support capturing cross-device streams into a single multi-GPU prompt graph.
@@ -1283,6 +1963,16 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             params.config.hc_packed ? "on" : "off (default)", hc_route.empty() ? "peer (default)" : hc_route.c_str(), params.config.graph_copy_skip ? "on" : "off (default)",
             use_prompt_graphs ? "on (default)" : "off (HIP default)", params.config.hc_up_staged ? "on" : "off (default)",
             params.config.dense_grouped ? "on" : "off (default)");
+    if (!params.config.ple_gguf.empty()) {
+        fprintf(stderr, "FNFL: --fnfl-ple-gguf %s\n", params.config.ple_gguf.c_str());
+    }
+    {
+        fn::runtime::ple_params ple_check;
+        if (!fn::runtime::read_ple_params(lp.model_path, ple_check, err, lp.ple_gguf)) {
+            err = "PLE: " + err;
+            return nullptr;
+        }
+    }
     fn::loader::run_load_report lr;
     auto m = std::make_unique<fn::model::model>();
     if (!fn::loader::load_for_run(lp, c.n_ctx_slot, *m, lr, err)) {
@@ -1295,6 +1985,14 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
             double(lr.free_after[1]) / 1073741824.0);
     fprintf(stderr, "FNFL: --fnfl-ple-table %s%s\n", fn::runtime::ple_residency_name(lp.ple_table),
             params.config.ple_table.empty() ? " (default)" : "");
+    {
+        const int32_t t_ple = fn::model::model::find("per_layer_token_embd.weight");
+        if (t_ple >= 0 && m->ple_table != nullptr && m->ple_bytes > 0) {
+            fprintf(stderr, "FNFL: PLE table format: %s (%.2f GiB, %s)\n", m->tp(t_ple).format,
+                    double(m->ple_bytes) / 1073741824.0,
+                    m->ple_owned.data() == nullptr ? "in-place mmap" : "owned host buffer");
+        }
+    }
     for (const std::string & line : fn::loader::ple_table_lines(lr)) {
         fprintf(stderr, "FNFL: %s\n", line.c_str());
     }
@@ -1308,10 +2006,20 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
         }
     }
     fprintf(stderr, "FNFL: %s\n", fn::loader::draft_expert_line(*m).c_str()); // ME7
+    for (const std::string & line : fn::loader::conversion_lines(*m)) {
+        fprintf(stderr, "FNFL: %s\n", line.c_str());
+    }
     fprintf(stderr, "FNFL: %s\n", fn::loader::router_f16_line(*m).c_str());   // FMS5
     if (!e->rt.init(std::move(m), c, err)) {
         err = "engine: " + err;
         return nullptr;
+    }
+    {
+        uint8_t fp[fn::runtime::ctx_fp_bytes] = {};
+        compute_engine_state_fp(e->rt.test_model(), c, params, fp);
+        e->rt.set_state_fingerprint(fp);
+        fprintf(stderr, "FNFL: state blob fingerprint %s (v%u)\n",
+                fn::runtime::ctx_fp_hex(fp, 8).c_str(), fn::runtime::ctx_blob_version);
     }
     if (split_k != 0) {
         // TTTS1: X-HELLO with the follower (connecting while it loads), the buffers mapped, the crossing on the
@@ -1385,21 +2093,21 @@ static fnfl_engine * fnfl_load_impl(const fnfl_load_params & params, fnfl_model_
 
 // Chinook: the autoconfig's adjustments on a copy (explicit flags win), then the engine for the GGUF's arch
 fnfl_engine * fnfl_load(const fnfl_load_params & params, fnfl_model_meta & meta, std::string & err) {
+    if (params.config.split_layer != 0 && !params.lora_adapters.empty()) {
+        err = "FNFL: --lora and --lora-scaled cannot be used with --fnfl-split-layer because the follower does not load adapters";
+        return nullptr;
+    }
     fnfl_load_params p = params;
     if (!chinook_autoconfig(p, err)) {
         return nullptr;
     }
     fnfl_engine * e = fnfl_load_impl(p, meta, err);
     if (e != nullptr) {
+        meta.full_vocab_sampling = e->standalone();
         // the context_over_budget check's numbers (each engine's loader fills its meta)
         e->n_ctx_slot = meta.n_ctx_slot > 0 ? meta.n_ctx_slot : !e->standalone() ? e->rt.config().n_ctx_slot : 0;
         e->n_slots    = std::max(1, meta.n_slots);
-        e->name       = e->q35 != nullptr  ? "qwen35" :
-                        e->q35m != nullptr ? "qwen35moe" :
-                        e->g4 != nullptr   ? "gemma4" :
-                        e->glm4 != nullptr ? "glm4moe" :
-                        e->bm3 != nullptr  ? "bailingmoe3" :
-                                             meta.arch;
+        e->name       = (e->desc != nullptr && !e->desc->plan_name.empty()) ? e->desc->plan_name : meta.arch;
         if (e->split != nullptr) {
             e->name += "-split";
         }
@@ -1413,24 +2121,28 @@ fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sam
         err = "no engine";
         return FNFL_BAD_REQUEST;
     }
-    if (engine->g4 != nullptr)   return engine->g4->set_sampling(slot, params, err);
-    if (engine->q35 != nullptr)  return engine->q35->set_sampling(slot, params, err);
-    if (engine->q35m != nullptr) return engine->q35m->set_sampling(slot, params, err);
-    if (engine->glm4 != nullptr) return engine->glm4->set_sampling(slot, params, err);
-    if (engine->bm3 != nullptr)  return engine->bm3->set_sampling(slot, params, err);
-    if (engine->ink2 != nullptr) return engine->ink2->set_sampling(slot, params, err);
+    if (engine->ext != nullptr) {
+        return engine->ext->set_sampling(slot, params, err);
+    }
     fn::runtime::request_options o;
     o.sampling.temp = params.temperature;
     o.sampling.top_k = params.top_k;
     o.sampling.top_p = params.top_p;
     o.sampling.min_p = params.min_p;
-    o.sampling.penalty_last_n = 0; // penalties are refused by the shell; off
+    const int32_t max_pen_n = engine->n_ctx_slot > 0 ? engine->n_ctx_slot : params.n_ctx;
+    o.sampling.penalty_last_n = (params.penalty_last_n > 0 && max_pen_n > 0 && params.penalty_last_n > max_pen_n)
+                                    ? max_pen_n
+                                    : params.penalty_last_n;
+    o.sampling.penalty_repeat = params.penalty_repeat;
+    o.sampling.penalty_freq = params.penalty_freq;
+    o.sampling.penalty_present = params.penalty_present;
     o.sampling.seed = params.seed;
     o.sampling.request = 0;
     o.max_tokens = params.max_tokens;
     o.n_ctx = params.n_ctx;
     o.ignore_eos = params.ignore_eos;
     o.think.budget = params.reasoning_budget;
+    o.think.loop_detect = params.reasoning_loop_detect;
     o.think.open = params.think_open;
     o.think.close = params.think_close;
     o.think.ends = params.think_ends;
@@ -1454,11 +2166,41 @@ fnfl_status fnfl_set_sampling(fnfl_engine * engine, int32_t slot, const fnfl_sam
 }
 
 struct fnfl_image {
-    std::shared_ptr<const fn::vision::prepared> p;
+    std::shared_ptr<const fn::vision::prepared>      p;
+    std::shared_ptr<const fn::engine_descriptor>     ext_owner;
+    std::shared_ptr<const void>                      ext;
 };
 
 int32_t fnfl_image_token() {
     return fn::runtime::image_token;
+}
+
+int32_t fnfl_engine_image_token(const fnfl_engine * engine) {
+    if (engine != nullptr && engine->ext != nullptr) {
+        const int32_t tok = engine->ext->image_token();
+        if (tok >= 0) {
+            return tok;
+        }
+    }
+    return fn::runtime::image_token;
+}
+
+const char * fnfl_engine_image_start_tag(const fnfl_engine * engine) {
+    if (engine != nullptr && engine->ext != nullptr) {
+        if (const char * t = engine->ext->image_start_tag(); t != nullptr) {
+            return t;
+        }
+    }
+    return "<|vision_start|>";
+}
+
+const char * fnfl_engine_image_end_tag(const fnfl_engine * engine) {
+    if (engine != nullptr && engine->ext != nullptr) {
+        if (const char * t = engine->ext->image_end_tag(); t != nullptr) {
+            return t;
+        }
+    }
+    return "<|vision_end|>";
 }
 
 fnfl_image * fnfl_image_prepare(const uint8_t *           data,
@@ -1489,12 +2231,35 @@ fnfl_image * fnfl_image_prepare(const uint8_t *           data,
     return out;
 }
 
+fnfl_image * fnfl_engine_image_prepare(const fnfl_engine *       engine,
+                                       const uint8_t *           data,
+                                       size_t                    n,
+                                       const fnfl_image_limits & limits,
+                                       fnfl_image_info &         info,
+                                       std::string &             err) {
+    if (engine != nullptr && engine->ext != nullptr && engine->desc != nullptr && engine->desc->supports_vision) {
+        std::shared_ptr<const void> handle;
+        if (!engine->ext->prepare_image(data, n, limits, info, handle, err)) {
+            return nullptr;
+        }
+        auto * out     = new fnfl_image;
+        out->ext_owner = engine->desc;
+        out->ext       = std::move(handle);
+        return out;
+    }
+    return fnfl_image_prepare(data, n, limits, info, err);
+}
+
 void fnfl_image_free(fnfl_image * image) {
     delete image;
 }
 
 bool fnfl_vision(const fnfl_engine * engine) {
-    return engine != nullptr && !engine->standalone() && !engine->rt.config().mmproj.empty();
+    if (engine == nullptr) return false;
+    if (engine->ext != nullptr) {
+        return engine->ext->has_vision();
+    }
+    return !engine->rt.config().mmproj.empty();
 }
 
 namespace {
@@ -1583,18 +2348,25 @@ fnfl_status fnfl_prefill_images(fnfl_engine *             engine,
         return FNFL_NO_CONTEXT;
     }
     fnfl_status st = FNFL_OK;
-    if (engine->g4 != nullptr) {
-        st = engine->g4->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
-    } else if (engine->q35 != nullptr) {
-        st = engine->q35->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
-    } else if (engine->q35m != nullptr) {
-        st = engine->q35m->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
-    } else if (engine->glm4 != nullptr) {
-        st = engine->glm4->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
-    } else if (engine->bm3 != nullptr) {
-        st = engine->bm3->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
-    } else if (engine->ink2 != nullptr) {
-        st = engine->ink2->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
+    if (engine->ext != nullptr) {
+        if (n_images > 0) {
+            std::vector<int64_t>                     cells(static_cast<size_t>(n_images));
+            std::vector<std::shared_ptr<const void>> handles(static_cast<size_t>(n_images));
+            for (int32_t i = 0; i < n_images; ++i) {
+                cells[static_cast<size_t>(i)]   = images[i].cell;
+                handles[static_cast<size_t>(i)] =
+                    (images[i].image->ext_owner == engine->desc) ? images[i].image->ext : nullptr;
+            }
+            std::string ierr;
+            st = engine->ext->prefill_images(slot, tokens, n_tokens, n_reuse,
+                                             cells.data(), handles.data(), n_images,
+                                             n_processed, progress, user, ierr);
+            if (st != FNFL_OK && !ierr.empty()) {
+                engine->glue_err = ierr;
+            }
+        } else {
+            st = engine->ext->prefill(slot, tokens, n_tokens, n_reuse, n_processed, progress, user);
+        }
     } else {
         st = prefill_core(engine, slot, tokens, n_tokens, n_reuse, im, n_processed, progress, user);
     }
@@ -1645,13 +2417,8 @@ uint32_t fnfl_think_utf8_entry(int32_t token, const char * bytes, size_t n) {
 
 // P1: the state blob for the server's prompt cache; the split pipe (TTTS1) does not carry blobs
 int64_t fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & err) {
-    if (engine != nullptr) {
-        if (engine->q35 != nullptr)  return engine->q35->state_size(slot, err);
-        if (engine->q35m != nullptr) return engine->q35m->state_size(slot, err);
-        if (engine->g4 != nullptr)   return engine->g4->state_size(slot, err);
-        if (engine->glm4 != nullptr) return engine->glm4->state_size(slot, err);
-        if (engine->bm3 != nullptr)  return engine->bm3->state_size(slot, err);
-        if (engine->ink2 != nullptr) return engine->ink2->state_size(slot, err);
+    if (engine != nullptr && engine->ext != nullptr) {
+        return engine->ext->state_size(slot, err);
     }
     if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots()) {
         err = "state bytes: no such slot";
@@ -1665,13 +2432,8 @@ int64_t fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & err) 
 }
 
 fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int64_t bytes, std::string & err) {
-    if (engine != nullptr) {
-        if (engine->q35 != nullptr)  return engine->q35->state_dump(slot, dst, bytes, err);
-        if (engine->q35m != nullptr) return engine->q35m->state_dump(slot, dst, bytes, err);
-        if (engine->g4 != nullptr)   return engine->g4->state_save(slot, dst, bytes, err);
-        if (engine->glm4 != nullptr) return engine->glm4->state_save(slot, dst, bytes, err);
-        if (engine->bm3 != nullptr)  return engine->bm3->state_save(slot, dst, bytes, err);
-        if (engine->ink2 != nullptr) return engine->ink2->state_save(slot, dst, bytes, err);
+    if (engine != nullptr && engine->ext != nullptr) {
+        return engine->ext->state_dump(slot, dst, bytes, err);
     }
     if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots() || dst == nullptr || bytes < 1) {
         err = "state dump: no such slot or buffer";
@@ -1689,13 +2451,8 @@ fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int6
 
 fnfl_status fnfl_state_adopt(fnfl_engine * engine, int32_t slot, const void * src, int64_t bytes,
                              const int32_t * pfx, int64_t n_pfx, std::string & err) {
-    if (engine != nullptr) {
-        if (engine->q35 != nullptr)  return engine->q35->state_adopt(slot, src, bytes, pfx, n_pfx, err);
-        if (engine->q35m != nullptr) return engine->q35m->state_adopt(slot, src, bytes, pfx, n_pfx, err);
-        if (engine->g4 != nullptr)   return engine->g4->state_load(slot, src, bytes, pfx, n_pfx, err);
-        if (engine->glm4 != nullptr) return engine->glm4->state_load(slot, src, bytes, pfx, n_pfx, err);
-        if (engine->bm3 != nullptr)  return engine->bm3->state_load(slot, src, bytes, pfx, n_pfx, err);
-        if (engine->ink2 != nullptr) return engine->ink2->state_load(slot, src, bytes, pfx, n_pfx, err);
+    if (engine != nullptr && engine->ext != nullptr) {
+        return engine->ext->state_adopt(slot, src, bytes, pfx, n_pfx, err);
     }
     if (engine == nullptr || slot < 0 || slot >= engine->rt.n_slots() || src == nullptr || bytes < 1 ||
         pfx == nullptr || n_pfx < 1) {
@@ -1714,18 +2471,476 @@ fnfl_status fnfl_state_adopt(fnfl_engine * engine, int32_t slot, const void * sr
     return st;
 }
 
+bool fnfl_state_adoptable(fnfl_engine * engine, int32_t slot) {
+    if (engine == nullptr || engine->split != nullptr) {
+        return false;
+    }
+    if (engine->ext != nullptr) {
+        return engine->ext->state_adoptable(slot);
+    }
+    return engine->rt.state_adoptable(slot);
+}
+
+bool fnfl_state_fingerprint(fnfl_engine * engine, uint8_t out[32], uint64_t * out_u64) {
+    if (engine == nullptr || engine->split != nullptr) {
+        return false;
+    }
+    uint8_t tmp[fn::runtime::ctx_fp_bytes] = {};
+    if (engine->ext != nullptr) {
+        if (!engine->ext->state_fingerprint(tmp)) {
+            return false;
+        }
+    } else if (!engine->rt.state_fingerprint(tmp)) {
+        return false;
+    }
+    if (out != nullptr) {
+        std::memcpy(out, tmp, fn::runtime::ctx_fp_bytes);
+    }
+    if (out_u64 != nullptr) {
+        *out_u64 = fn::runtime::ctx_fp_u64(tmp);
+    }
+    return true;
+}
+
+uint64_t fnfl_prompt_key(const int32_t * tokens, int64_t n_tokens) {
+    if (tokens == nullptr || n_tokens <= 0) {
+        return 0;
+    }
+    return fn::runtime::token_key(tokens, n_tokens);
+}
+
+struct fnfl_pc_store {
+    struct write_job {
+        uint64_t                                    prefix_hash = 0;
+        int64_t                                     n_tokens    = 0;
+        std::shared_ptr<const std::vector<uint8_t>> blob;
+    };
+    struct verified_id {
+        fn::runtime::cart_key key;
+        int64_t               created_ns = 0;
+        bool operator==(const verified_id & o) const { return key == o.key && created_ns == o.created_ns; }
+    };
+
+    static constexpr size_t   kMaxQueueItems = 2;
+    static constexpr uint64_t kMaxQueueBytes = 4ull << 30;
+    static constexpr size_t   kMaxVerified   = 256;
+
+    fn::runtime::cartridge_store store;
+    uint64_t                     model_fp = 0;
+    mutable std::mutex           mu;
+    std::condition_variable      cv;
+    std::deque<write_job>        queue;
+    uint64_t                     queued_bytes    = 0;
+    uint64_t                     in_flight_bytes = 0;
+    bool                         has_in_flight   = false;
+    fn::runtime::cart_key        in_flight_key{};
+    std::deque<verified_id>      verified; // already XXH64-verified in this process lifetime (while flock is held)
+    bool                         stopping = false;
+    int64_t                      n_write_dropped = 0;
+    int64_t                      n_write_errors  = 0;
+    std::thread                  writer;
+
+    bool is_verified_locked(const fn::runtime::cart_key & k, int64_t created_ns) const {
+        const verified_id id{k, created_ns};
+        return std::find(verified.begin(), verified.end(), id) != verified.end();
+    }
+
+    void mark_verified_locked(const fn::runtime::cart_key & k, int64_t created_ns) {
+        const verified_id id{k, created_ns};
+        if (std::find(verified.begin(), verified.end(), id) != verified.end()) {
+            return;
+        }
+        verified.push_back(id);
+        while (verified.size() > kMaxVerified) {
+            verified.pop_front();
+        }
+    }
+
+    void writer_loop() {
+        for (;;) {
+            write_job             job;
+            fn::runtime::cart_key key{};
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&]() { return stopping || !queue.empty(); });
+                if (queue.empty()) {
+                    return; // stopping && queue drained
+                }
+                job = std::move(queue.front());
+                queue.pop_front();
+                const uint64_t jbytes = uint64_t(job.blob->size());
+                queued_bytes -= jbytes;
+                key = fn::runtime::cart_key{model_fp, job.prefix_hash, job.n_tokens};
+                if (store.contains(key)) {
+                    store.touch_key(key);
+                    continue;
+                }
+                has_in_flight   = true;
+                in_flight_key   = key;
+                in_flight_bytes = jbytes;
+            }
+            // Write temp file, hash, and fsync outside the index lock so adopt_best() never stalls on disk I/O.
+            fn::runtime::cart_staged staged;
+            std::string              werr;
+            const bool               prep_ok = store.prepare_put(
+                key, job.blob->data(), int64_t(job.blob->size()), staged, werr);
+            std::vector<std::string> victims;
+            std::string              committed_path;
+            int64_t                  atime_ns  = 0;
+            bool                     commit_ok = false;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                has_in_flight   = false;
+                in_flight_bytes = 0;
+                if (prep_ok) {
+                    const int64_t created_ns = staged.created_ns;
+                    commit_ok = store.commit_put_locked(staged, victims, committed_path, atime_ns, werr);
+                    if (commit_ok) {
+                        mark_verified_locked(key, created_ns);
+                    } else {
+                        ++n_write_errors;
+                        fprintf(stderr, "fnfl-pc-disk: commit failed for %lld tokens (%s)\n",
+                                (long long) key.n_tokens, werr.c_str());
+                    }
+                } else {
+                    ++n_write_errors;
+                    fprintf(stderr, "fnfl-pc-disk: write failed for %lld tokens (%s)\n",
+                            (long long) key.n_tokens, werr.c_str());
+                }
+            }
+            // Unlink evicted multi-GB victims, fsync directory, and stamp atime outside the index lock.
+            if (commit_ok) {
+                store.finish_put(victims, committed_path, atime_ns);
+            }
+        }
+    }
+};
+
+fnfl_pc_store * fnfl_pc_store_open(const char * dir, uint64_t quota_bytes, uint64_t model_fp,
+                                   bool durable, std::string & err) {
+    if (dir == nullptr || dir[0] == '\0' || model_fp == 0) {
+        err = "fnfl-pc-disk: empty directory or unset model fingerprint";
+        return nullptr;
+    }
+    auto s = std::make_unique<fnfl_pc_store>();
+    s->model_fp = model_fp;
+    fn::runtime::cartridge_store_cfg cfg;
+    cfg.dir            = dir;
+    cfg.quota_bytes    = quota_bytes;
+    cfg.durable        = durable;
+    cfg.require_fsb1   = true;
+    cfg.exclusive_lock = true;
+    if (!s->store.init(cfg, err)) {
+        return nullptr;
+    }
+    try {
+        s->writer = std::thread([raw = s.get()]() { raw->writer_loop(); });
+    } catch (const std::exception & ex) {
+        s->store.close();
+        err = std::string("fnfl-pc-disk: failed to start writer thread: ") + ex.what();
+        return nullptr;
+    }
+    return s.release();
+}
+
+void fnfl_pc_store_close(fnfl_pc_store * store) {
+    if (store == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(store->mu);
+        store->stopping = true;
+    }
+    store->cv.notify_all();
+    if (store->writer.joinable()) {
+        store->writer.join();
+    }
+    store->store.close();
+    delete store;
+}
+
+bool fnfl_pc_store_would_accept(fnfl_pc_store * store, uint64_t prefix_hash, int64_t n_tokens,
+                                int64_t blob_bytes, std::string & err) {
+    err.clear();
+    if (store == nullptr || n_tokens <= 0 || blob_bytes <= 0) {
+        err = "fnfl-pc-disk: bad arguments";
+        return false;
+    }
+    const fn::runtime::cart_key key{store->model_fp, prefix_hash, n_tokens};
+    std::lock_guard<std::mutex> lk(store->mu);
+    if (store->stopping) {
+        err = "fnfl-pc-disk: store closing";
+        return false;
+    }
+    const uint64_t quota  = store->store.cfg().quota_bytes;
+    const uint64_t fbytes = uint64_t(fn::runtime::cart_payload_off) + uint64_t(blob_bytes);
+    if (quota != 0 && fbytes > quota) {
+        err = "fnfl-pc-disk: blob exceeds disk quota";
+        return false;
+    }
+    if (store->store.contains(key)) {
+        store->store.touch_key(key);
+        err = "already persisted";
+        return false; // no GPU dump needed
+    }
+    if (store->has_in_flight && store->in_flight_key == key) {
+        err = "already in flight";
+        return false;
+    }
+    for (const auto & q : store->queue) {
+        if (q.prefix_hash == prefix_hash && q.n_tokens == n_tokens) {
+            err = "already queued";
+            return false;
+        }
+    }
+    const uint64_t pending = store->queued_bytes + store->in_flight_bytes;
+    if (store->queue.size() >= fnfl_pc_store::kMaxQueueItems ||
+        (pending > 0 && pending + uint64_t(blob_bytes) > fnfl_pc_store::kMaxQueueBytes)) {
+        ++store->n_write_dropped;
+        err = "fnfl-pc-disk: async write queue full";
+        return false;
+    }
+    return true;
+}
+
+bool fnfl_pc_store_put_async(fnfl_pc_store * store, uint64_t prefix_hash, int64_t n_tokens,
+                             std::shared_ptr<const std::vector<uint8_t>> blob, std::string & err) {
+    if (store == nullptr || !blob || blob->empty() || n_tokens <= 0) {
+        err = "fnfl-pc-disk: bad put arguments";
+        return false;
+    }
+    // Validate that the FSB1 header agrees with the disk key before persisting.
+    {
+        fn::runtime::ctx_blob_head             bh;
+        std::vector<fn::runtime::ctx_blob_sec> bs;
+        std::string                            berr;
+        if (!fn::runtime::ctx_blob_read(blob->data(), int64_t(blob->size()), bh, bs, berr)) {
+            err = "fnfl-pc-disk: invalid FSB1 blob (" + berr + ")";
+            return false;
+        }
+        if (bh.n != n_tokens || bh.key != prefix_hash) {
+            err = "fnfl-pc-disk: blob header (n=" + std::to_string(bh.n) + ") disagrees with key (n=" +
+                  std::to_string(n_tokens) + ")";
+            return false;
+        }
+    }
+    const fn::runtime::cart_key key{store->model_fp, prefix_hash, n_tokens};
+    std::lock_guard<std::mutex> lk(store->mu);
+    if (store->stopping) {
+        err = "fnfl-pc-disk: store closing";
+        return false;
+    }
+    const uint64_t quota  = store->store.cfg().quota_bytes;
+    const uint64_t fbytes = uint64_t(fn::runtime::cart_payload_off) + uint64_t(blob->size());
+    if (quota != 0 && fbytes > quota) {
+        err = "fnfl-pc-disk: blob exceeds disk quota";
+        return false;
+    }
+    if (store->store.contains(key)) {
+        store->store.touch_key(key);
+        return true; // already persisted; LRU refreshed with zero disk write
+    }
+    if (store->has_in_flight && store->in_flight_key == key) {
+        return true;
+    }
+    for (const auto & q : store->queue) {
+        if (q.prefix_hash == prefix_hash && q.n_tokens == n_tokens) {
+            return true;
+        }
+    }
+    const uint64_t pending = store->queued_bytes + store->in_flight_bytes;
+    if (store->queue.size() >= fnfl_pc_store::kMaxQueueItems ||
+        (pending > 0 && pending + uint64_t(blob->size()) > fnfl_pc_store::kMaxQueueBytes)) {
+        ++store->n_write_dropped;
+        err = "fnfl-pc-disk: async write queue full";
+        return false;
+    }
+    store->queued_bytes += uint64_t(blob->size());
+    store->queue.push_back(fnfl_pc_store::write_job{prefix_hash, n_tokens, std::move(blob)});
+    store->cv.notify_one();
+    return true;
+}
+
+int64_t fnfl_pc_store_adopt_best(fnfl_pc_store * store, fnfl_engine * engine, int32_t slot,
+                                 const int32_t * task_tokens, int64_t n_task_tokens,
+                                 int64_t min_n_tokens, int64_t max_n_tokens,
+                                 int64_t & out_bytes, double & out_verify_ms,
+                                 double & out_adopt_ms, std::string & err) {
+    out_bytes     = 0;
+    out_verify_ms = 0.0;
+    out_adopt_ms  = 0.0;
+    err.clear();
+    if (store == nullptr || engine == nullptr || task_tokens == nullptr || n_task_tokens <= 1) {
+        return -1;
+    }
+    const int64_t cap_n = std::min(n_task_tokens - 1, max_n_tokens);
+    if (cap_n <= min_n_tokens) {
+        return -1;
+    }
+    // Cheap idle preflight BEFORE touching disk or hashing multi-GB payloads on the task thread.
+    if (!fnfl_state_adoptable(engine, slot)) {
+        return -1;
+    }
+
+    // Collect distinct candidate token lengths stored for this model_fp under the index lock.
+    std::vector<int64_t> lengths;
+    {
+        std::lock_guard<std::mutex> lk(store->mu);
+        for (const auto & e : store->store.entries()) {
+            if (e.key.model_fp == store->model_fp && e.key.n_tokens > min_n_tokens && e.key.n_tokens <= cap_n) {
+                lengths.push_back(e.key.n_tokens);
+            }
+        }
+    }
+    if (lengths.empty()) {
+        return 0;
+    }
+    std::sort(lengths.begin(), lengths.end());
+    lengths.erase(std::unique(lengths.begin(), lengths.end()), lengths.end());
+
+    // Single linear FNV-1a pass over task_tokens[0..lengths.back()) matching fn::runtime::token_key().
+    std::vector<std::pair<int64_t, uint64_t>> candidates;
+    candidates.reserve(lengths.size());
+    uint64_t h = 0xcbf29ce484222325ull;
+    int64_t  i = 0;
+    for (const int64_t target_n : lengths) {
+        for (; i < target_n; ++i) {
+            const uint32_t v = static_cast<uint32_t>(task_tokens[i]);
+            for (int32_t b = 0; b < 4; ++b) {
+                h = (h ^ ((v >> (8 * b)) & 0xffu)) * 0x100000001b3ull;
+            }
+        }
+        candidates.emplace_back(target_n, h);
+    }
+
+    // Filter to keys actually present, deepest first.
+    std::vector<fn::runtime::cart_key> hits;
+    {
+        std::lock_guard<std::mutex> lk(store->mu);
+        for (auto it = candidates.rbegin(); it != candidates.rend(); ++it) {
+            const fn::runtime::cart_key k{store->model_fp, it->second, it->first};
+            if (store->store.contains(k)) {
+                hits.push_back(k);
+            }
+        }
+        if (hits.empty()) {
+            store->store.record_miss();
+            return 0;
+        }
+    }
+
+    uint8_t engine_fp[fn::runtime::ctx_fp_bytes] = {};
+    const bool have_fp = fnfl_state_fingerprint(engine, engine_fp, nullptr);
+
+    using clk = std::chrono::steady_clock;
+    for (const fn::runtime::cart_key & k : hits) {
+        fn::runtime::mapped_cartridge mapped;
+        std::string                   oerr;
+        bool                          already_verified = false;
+        {
+            std::lock_guard<std::mutex> lk(store->mu);
+            if (!store->store.open_mapped(k, mapped, oerr)) {
+                err = oerr;
+                continue;
+            }
+            already_verified = store->is_verified_locked(k, mapped.head().created_ns);
+        }
+        const int64_t created_ns = mapped.head().created_ns;
+
+        // Cheap FSB1 header, 256-bit engine_fp, and 128-bit prefix checks BEFORE hashing the full payload.
+        fn::runtime::ctx_blob_head             bh;
+        std::vector<fn::runtime::ctx_blob_sec> bs;
+        std::string                            berr;
+        if (!mapped.blob(bh, bs, berr) || fn::runtime::ctx_blob_extent(bh, bs) > mapped.size() ||
+            bh.n != k.n_tokens || bh.key != k.prefix_hash ||
+            (have_fp && std::memcmp(bh.engine_fp, engine_fp, fn::runtime::ctx_fp_bytes) != 0)) {
+            mapped.reset();
+            std::lock_guard<std::mutex> lk(store->mu);
+            store->store.quarantine_entry(k, created_ns, /*adjust_hit_to_miss=*/true);
+            err = !berr.empty() ? berr
+                  : (bh.n != k.n_tokens || bh.key != k.prefix_hash)
+                        ? "fnfl-pc-disk: FSB1 header disagrees with cartridge key"
+                        : "fnfl-pc-disk: 256-bit engine fingerprint mismatch";
+            fprintf(stderr, "fnfl-pc-disk: quarantined incompatible cartridge at %lld tokens (%s)\n",
+                    (long long) k.n_tokens, err.c_str());
+            continue;
+        }
+        const uint64_t pfx_xxh = fn::runtime::xxh64(task_tokens, size_t(k.n_tokens) * sizeof(int32_t));
+        if (bh.tok_xxh64 != pfx_xxh) {
+            // Different prompt colliding on 64-bit FNV-1a: valid cartridge for another prompt, do not quarantine.
+            mapped.reset();
+            continue;
+        }
+
+        if (!already_verified) {
+            const auto  t_v0 = clk::now();
+            std::string verr;
+            const bool  vok = store->store.verify_mapped(mapped, verr);
+            out_verify_ms   = std::chrono::duration<double, std::milli>(clk::now() - t_v0).count();
+            if (!vok) {
+                mapped.reset();
+                std::lock_guard<std::mutex> lk(store->mu);
+                store->store.quarantine_entry(k, created_ns, /*adjust_hit_to_miss=*/true);
+                err = verr;
+                fprintf(stderr, "fnfl-pc-disk: quarantined corrupt cartridge at %lld tokens (%s)\n",
+                        (long long) k.n_tokens, verr.c_str());
+                continue;
+            }
+            std::lock_guard<std::mutex> lk(store->mu);
+            store->mark_verified_locked(k, created_ns);
+        } else {
+            out_verify_ms = 0.0;
+        }
+
+        const auto        t_a0 = clk::now();
+        std::string       aerr;
+        const fnfl_status st = fnfl_state_adopt(engine, slot, mapped.data(), mapped.size(),
+                                                task_tokens, k.n_tokens, aerr);
+        out_adopt_ms = std::chrono::duration<double, std::milli>(clk::now() - t_a0).count();
+        if (st == FNFL_OK) {
+            out_bytes = mapped.size();
+            return k.n_tokens;
+        }
+        err = aerr;
+        // Stop on the first engine-level adopt refusal (busy, NO_CONTEXT, or geometry error) so we never
+        // burn seconds hashing shallower candidates on the server task thread.
+        fprintf(stderr, "fnfl-pc-disk: adopt stopped at %lld tokens (%s); falling back\n",
+                (long long) k.n_tokens, aerr.c_str());
+        return -1;
+    }
+    return 0;
+}
+
+bool fnfl_pc_store_stats_get(const fnfl_pc_store * store, fnfl_pc_store_stats & out) {
+    out = fnfl_pc_store_stats{};
+    if (store == nullptr) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(store->mu);
+    const auto & st     = store->store.stats();
+    out.entries         = int64_t(store->store.entries().size());
+    out.used_bytes      = store->store.used_bytes();
+    out.quota_bytes     = store->store.cfg().quota_bytes;
+    out.n_put           = st.n_put;
+    out.n_hit           = st.n_hit;
+    out.n_miss          = st.n_miss;
+    out.n_evicted       = st.n_evicted;
+    out.n_quarantined   = st.n_quarantined;
+    out.n_tmp_removed   = st.n_tmp_removed;
+    out.n_write_dropped = store->n_write_dropped;
+    out.n_write_errors  = store->n_write_errors;
+    return true;
+}
+
 fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & result) {
     glue_err_reset(engine);
     result = fnfl_step_result();
     if (engine == nullptr) {
         return FNFL_BAD_REQUEST;
     }
-    if (engine->g4 != nullptr)   return engine->g4->step(slot, result);
-    if (engine->q35 != nullptr)  return engine->q35->step(slot, result);
-    if (engine->q35m != nullptr) return engine->q35m->step(slot, result);
-    if (engine->glm4 != nullptr) return engine->glm4->step(slot, result);
-    if (engine->bm3 != nullptr)  return engine->bm3->step(slot, result);
-    if (engine->ink2 != nullptr) return engine->ink2->step(slot, result);
+    if (engine->ext != nullptr) {
+        return engine->ext->step(slot, result);
+    }
     if (engine->split != nullptr) {
         // one slot's step on the split: a group of one, synchronous
         fn::runtime::joint_step_out out;
@@ -1738,11 +2953,12 @@ fnfl_status fnfl_step(fnfl_engine * engine, int32_t slot, fnfl_step_result & res
         result.d        = out.d;
         result.a        = out.a;
         result.lookup   = out.lookup;
+        result.symbolic = out.symbolic;
         think_of(engine, slot, result);
         return to_status(out.st);
     }
     const fnfl_status st = to_status(engine->rt.step(slot, result.tokens, result.n_tokens, result.end,
-                                                     &result.d, &result.a, &result.lookup));
+                                                     &result.d, &result.a, &result.lookup, &result.symbolic));
     think_of(engine, slot, result);
     return st;
 }
@@ -1754,27 +2970,10 @@ fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t
         n < 1 || n > 4) {
         return FNFL_BAD_REQUEST;
     }
-    if (engine->standalone()) {
+    if (engine->ext != nullptr) {
         for (int32_t k = 0; k < n; ++k) {
-            if (engine->g4 != nullptr) {
-                status[k] = engine->g4->step(slots[k], results[k]);
-                errors[k] = status[k] == FNFL_OK ? std::string() : engine->g4->last_error();
-            } else if (engine->q35 != nullptr) {
-                status[k] = engine->q35->step(slots[k], results[k]);
-                errors[k] = status[k] == FNFL_OK ? std::string() : engine->q35->last_error();
-            } else if (engine->q35m != nullptr) {
-                status[k] = engine->q35m->step(slots[k], results[k]);
-                errors[k] = status[k] == FNFL_OK ? std::string() : engine->q35m->last_error();
-            } else if (engine->glm4 != nullptr) {
-                status[k] = engine->glm4->step(slots[k], results[k]);
-                errors[k] = status[k] == FNFL_OK ? std::string() : engine->glm4->last_error();
-            } else if (engine->bm3 != nullptr) {
-                status[k] = engine->bm3->step(slots[k], results[k]);
-                errors[k] = status[k] == FNFL_OK ? std::string() : engine->bm3->last_error();
-            } else {
-                status[k] = engine->ink2->step(slots[k], results[k]);
-                errors[k] = status[k] == FNFL_OK ? std::string() : engine->ink2->last_error();
-            }
+            status[k] = engine->ext->step(slots[k], results[k]);
+            errors[k] = status[k] == FNFL_OK ? std::string() : engine->ext->last_error();
         }
         return FNFL_OK;
     }
@@ -1822,6 +3021,7 @@ fnfl_status fnfl_step_joint(fnfl_engine * engine, const int32_t * slots, int32_t
         results[k].d        = out[k].d;
         results[k].a        = out[k].a;
         results[k].lookup   = out[k].lookup;
+        results[k].symbolic = out[k].symbolic;
         status[k]           = to_status(out[k].st);
         errors[k]           = out[k].why;
         think_of(engine, slots[k], results[k]);
@@ -1873,6 +3073,7 @@ fnfl_status fnfl_step_pipe(fnfl_engine *      engine,
         results[k].d = out[k].d;
         results[k].a = out[k].a;
         results[k].lookup = out[k].lookup;
+        results[k].symbolic = out[k].symbolic;
         status[k] = to_status(out[k].st);
         errors[k] = out[k].why;
         think_of(engine, slots[k], results[k]);
@@ -1885,12 +3086,9 @@ fnfl_status fnfl_truncate(fnfl_engine * engine, int32_t slot, int32_t n_keep) {
     if (engine == nullptr) {
         return FNFL_BAD_REQUEST;
     }
-    if (engine->g4 != nullptr)   return engine->g4->truncate(slot, n_keep);
-    if (engine->q35 != nullptr)  return engine->q35->truncate(slot, n_keep);
-    if (engine->q35m != nullptr) return engine->q35m->truncate(slot, n_keep);
-    if (engine->glm4 != nullptr) return engine->glm4->truncate(slot, n_keep);
-    if (engine->bm3 != nullptr)  return engine->bm3->truncate(slot, n_keep);
-    if (engine->ink2 != nullptr) return engine->ink2->truncate(slot, n_keep);
+    if (engine->ext != nullptr) {
+        return engine->ext->truncate(slot, n_keep);
+    }
     if (engine->split != nullptr) {
         return to_status(engine->split->pipe->truncate(slot, n_keep));
     }
@@ -1901,13 +3099,8 @@ std::string fnfl_last_error(const fnfl_engine * engine) {
     if (engine != nullptr && !engine->glue_err.empty()) {
         return engine->glue_err;
     }
-    if (engine != nullptr) {
-        if (engine->g4 != nullptr)   return engine->g4->last_error();
-        if (engine->q35 != nullptr)  return engine->q35->last_error();
-        if (engine->q35m != nullptr) return engine->q35m->last_error();
-        if (engine->glm4 != nullptr) return engine->glm4->last_error();
-        if (engine->bm3 != nullptr)  return engine->bm3->last_error();
-        if (engine->ink2 != nullptr) return engine->ink2->last_error();
+    if (engine != nullptr && engine->ext != nullptr) {
+        return engine->ext->last_error();
     }
     if (engine != nullptr && engine->split != nullptr) {
         const std::string & e = engine->split->lead.error();
@@ -1921,12 +3114,9 @@ fnfl_status fnfl_slot_tokens(const fnfl_engine * engine, int32_t slot, std::vect
     if (engine == nullptr) {
         return FNFL_BAD_REQUEST;
     }
-    if (engine->g4 != nullptr)   return engine->g4->slot_tokens(slot, tokens, pending);
-    if (engine->q35 != nullptr)  return engine->q35->slot_tokens(slot, tokens, pending);
-    if (engine->q35m != nullptr) return engine->q35m->slot_tokens(slot, tokens, pending);
-    if (engine->glm4 != nullptr) return engine->glm4->slot_tokens(slot, tokens, pending);
-    if (engine->bm3 != nullptr)  return engine->bm3->slot_tokens(slot, tokens, pending);
-    if (engine->ink2 != nullptr) return engine->ink2->slot_tokens(slot, tokens, pending);
+    if (engine->ext != nullptr) {
+        return engine->ext->slot_tokens(slot, tokens, pending);
+    }
     if (engine->split != nullptr) {
         // the slot's group in flight ends first (the shell checks between calls)
         engine->split->pipe->settle(slot);
@@ -1962,8 +3152,41 @@ int32_t fnfl_read_begin_images(fnfl_engine *             engine,
                                int32_t                   n_images,
                                int32_t *                 n_processed) {
     glue_err_reset(engine);
+    if (engine == nullptr || n_images < 0 || (n_images > 0 && images == nullptr)) {
+        return -1;
+    }
+    if (engine->ext != nullptr) {
+        std::string err;
+        fnfl_status st = FNFL_OK;
+        if (n_images > 0) {
+            std::vector<int64_t>                     cells(static_cast<size_t>(n_images));
+            std::vector<std::shared_ptr<const void>> handles(static_cast<size_t>(n_images));
+            for (int32_t i = 0; i < n_images; ++i) {
+                if (images[i].image == nullptr) {
+                    engine->glue_err = "invalid image handle";
+                    return -1;
+                }
+                cells[static_cast<size_t>(i)]   = images[i].cell;
+                handles[static_cast<size_t>(i)] =
+                    (images[i].image->ext_owner == engine->desc) ? images[i].image->ext : nullptr;
+            }
+            st = engine->ext->read_begin_images(slot, tokens, n_tokens, n_reuse,
+                                                cells.data(), handles.data(), n_images,
+                                                n_processed, err);
+        } else {
+            st = engine->ext->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err);
+        }
+        if (st != FNFL_OK && !err.empty()) {
+            engine->glue_err = err;
+        }
+        const int32_t r = st == FNFL_OK ? 0 : (st == FNFL_NO_CONTEXT ? 1 : -1);
+        if (r == 1 && !context_over(engine, n_tokens, n_reuse)) {
+            enrich_no_context(engine, n_tokens, n_reuse);
+        }
+        return r;
+    }
     std::vector<fn::runtime::prompt_image> im;
-    if (engine == nullptr || !prompt_images(images, n_images, im)) {
+    if (!prompt_images(images, n_images, im)) {
         return -1;
     }
     // Chinook: 1 (no room) for a prompt over the slot's context carries the typed context_over_budget numbers in the
@@ -1982,17 +3205,6 @@ static int32_t read_begin_any(fnfl_engine *                                  eng
                               int32_t                                        n_reuse,
                               const std::vector<fn::runtime::prompt_image> & im,
                               int32_t *                                      n_processed) {
-    if (engine->standalone()) {
-        std::string err;
-        const fnfl_status st =
-            engine->g4 != nullptr   ? engine->g4->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
-            engine->q35 != nullptr  ? engine->q35->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
-            engine->q35m != nullptr ? engine->q35m->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
-            engine->glm4 != nullptr ? engine->glm4->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
-            engine->bm3 != nullptr  ? engine->bm3->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err) :
-                                      engine->ink2->read_begin(slot, tokens, n_tokens, n_reuse, n_processed, err);
-        return st == FNFL_OK ? 0 : (st == FNFL_NO_CONTEXT ? 1 : -1);
-    }
     const std::vector<fn::runtime::prompt_image> * imp = im.empty() ? nullptr : &im;
     int32_t                                        n   = 0;
     const int32_t r = engine->split != nullptr ?
@@ -2040,12 +3252,9 @@ fnfl_read_status fnfl_read_step(fnfl_engine * engine, int32_t slot, int32_t n_gr
     if (engine == nullptr) {
         return FNFL_READ_ERROR;
     }
-    if (engine->g4 != nullptr)   return engine->g4->read_step(slot, n_groups);
-    if (engine->q35 != nullptr)  return engine->q35->read_step(slot, n_groups);
-    if (engine->q35m != nullptr) return engine->q35m->read_step(slot, n_groups);
-    if (engine->glm4 != nullptr) return engine->glm4->read_step(slot, n_groups);
-    if (engine->bm3 != nullptr)  return engine->bm3->read_step(slot, n_groups);
-    if (engine->ink2 != nullptr) return engine->ink2->read_step(slot, n_groups);
+    if (engine->ext != nullptr) {
+        return engine->ext->read_step(slot, n_groups);
+    }
     const fn::runtime::read_mode m = mode == FNFL_READ_LONE    ? fn::runtime::read_mode::lone :
                                      mode == FNFL_READ_WRITERS ? fn::runtime::read_mode::writers :
                                                                  fn::runtime::read_mode::shared;
@@ -2095,12 +3304,9 @@ fnfl_read_status fnfl_read_step_paced(fnfl_engine * engine, int32_t slot) {
     if (engine == nullptr) {
         return FNFL_READ_ERROR;
     }
-    if (engine->g4 != nullptr)   return engine->g4->read_step(slot, 1);
-    if (engine->q35 != nullptr)  return engine->q35->read_step(slot, 1);
-    if (engine->q35m != nullptr) return engine->q35m->read_step(slot, 1);
-    if (engine->glm4 != nullptr) return engine->glm4->read_step(slot, 1);
-    if (engine->bm3 != nullptr)  return engine->bm3->read_step(slot, 1);
-    if (engine->ink2 != nullptr) return engine->ink2->read_step(slot, 1);
+    if (engine->ext != nullptr) {
+        return engine->ext->read_step(slot, 1);
+    }
     // the owner's book: the split's front (its pipeline), or resident TP's engine
     pace::pacer &            p = engine->split != nullptr ? engine->split->pipe->pace() : engine->rt.pacer();
     fn::runtime::read_budget b;
@@ -2160,13 +3366,9 @@ fnfl_read_status fnfl_read_poll(fnfl_engine * engine, int32_t slot) {
 }
 
 void fnfl_read_cancel(fnfl_engine * engine, int32_t slot) {
-    if (engine != nullptr) {
-        if (engine->g4 != nullptr)   { engine->g4->read_cancel(slot); return; }
-        if (engine->q35 != nullptr)  { engine->q35->read_cancel(slot); return; }
-        if (engine->q35m != nullptr) { engine->q35m->read_cancel(slot); return; }
-        if (engine->glm4 != nullptr) { engine->glm4->read_cancel(slot); return; }
-        if (engine->bm3 != nullptr)  { engine->bm3->read_cancel(slot); return; }
-        if (engine->ink2 != nullptr) { engine->ink2->read_cancel(slot); return; }
+    if (engine != nullptr && engine->ext != nullptr) {
+        engine->ext->read_cancel(slot);
+        return;
     }
     if (engine != nullptr && engine->split != nullptr) {
         engine->split->lead.read_cancel(slot);
@@ -2177,13 +3379,8 @@ void fnfl_read_cancel(fnfl_engine * engine, int32_t slot) {
 
 bool fnfl_read_info(const fnfl_engine * engine, int32_t slot, fnfl_read_report & info) {
     info = fnfl_read_report();
-    if (engine != nullptr) {
-        if (engine->g4 != nullptr)   return engine->g4->read_info(slot, info);
-        if (engine->q35 != nullptr)  return engine->q35->read_info(slot, info);
-        if (engine->q35m != nullptr) return engine->q35m->read_info(slot, info);
-        if (engine->glm4 != nullptr) return engine->glm4->read_info(slot, info);
-        if (engine->bm3 != nullptr)  return engine->bm3->read_info(slot, info);
-        if (engine->ink2 != nullptr) return engine->ink2->read_info(slot, info);
+    if (engine != nullptr && engine->ext != nullptr) {
+        return engine->ext->read_info(slot, info);
     }
     fn::runtime::read_info r;
     if (engine == nullptr || !engine->rt.get_read_info(slot, r)) {
@@ -2257,13 +3454,8 @@ bool fnfl_read_prefetch(fnfl_engine * engine, int32_t now_slot, int32_t next_slo
 }
 
 bool fnfl_resident_tp(const fnfl_engine * engine) {
-    if (engine != nullptr) {
-        if (engine->g4 != nullptr)   return engine->g4->resident_tp();
-        if (engine->q35 != nullptr)  return engine->q35->resident_tp();
-        if (engine->q35m != nullptr) return engine->q35m->resident_tp();
-        if (engine->glm4 != nullptr) return engine->glm4->resident_tp();
-        if (engine->bm3 != nullptr)  return engine->bm3->resident_tp();
-        if (engine->ink2 != nullptr) return engine->ink2->resident_tp();
+    if (engine != nullptr && engine->ext != nullptr) {
+        return engine->ext->resident_tp();
     }
     return engine != nullptr && engine->rt.resident_sched();  // JF2 (PR E): the server's scheduling path
 }
@@ -2285,13 +3477,8 @@ int32_t fnfl_lane_owner(const fnfl_engine * engine, int32_t lane) {
 }
 
 fnfl_status fnfl_release_slot(fnfl_engine * engine, int32_t slot) {
-    if (engine != nullptr) {
-        if (engine->g4 != nullptr)   return engine->g4->release_slot(slot);
-        if (engine->q35 != nullptr)  return engine->q35->release_slot(slot);
-        if (engine->q35m != nullptr) return engine->q35m->release_slot(slot);
-        if (engine->glm4 != nullptr) return engine->glm4->release_slot(slot);
-        if (engine->bm3 != nullptr)  return engine->bm3->release_slot(slot);
-        if (engine->ink2 != nullptr) return engine->ink2->release_slot(slot);
+    if (engine != nullptr && engine->ext != nullptr) {
+        return engine->ext->release_slot(slot);
     }
     if (engine != nullptr && engine->split != nullptr) {
         return to_status(engine->split->pipe->release_slot(slot));
@@ -2308,26 +3495,16 @@ fnfl_status fnfl_set_pos_offset(fnfl_engine * engine, int32_t slot, int32_t off)
 }
 
 int32_t fnfl_slot_held(const fnfl_engine * engine, int32_t slot) {
-    if (engine != nullptr) {
-        if (engine->q35 != nullptr)  return engine->q35->held(slot);
-        if (engine->q35m != nullptr) return engine->q35m->held(slot);
-        if (engine->g4 != nullptr)   return engine->g4->held(slot);
-        if (engine->glm4 != nullptr) return engine->glm4->held(slot);
-        if (engine->bm3 != nullptr)  return engine->bm3->held(slot);
-        if (engine->ink2 != nullptr) return engine->ink2->held(slot);
+    if (engine != nullptr && engine->ext != nullptr) {
+        return engine->ext->held(slot);
     }
     return engine == nullptr ? 0 : static_cast<int32_t>(engine->rt.held(slot));
 }
 
 bool fnfl_pool(const fnfl_engine * engine, fnfl_pool_report & out) {
     out = fnfl_pool_report();
-    if (engine != nullptr) {
-        if (engine->g4 != nullptr)   return engine->g4->pool(out);
-        if (engine->q35 != nullptr)  return engine->q35->pool(out);
-        if (engine->q35m != nullptr) return engine->q35m->pool(out);
-        if (engine->glm4 != nullptr) return engine->glm4->pool(out);
-        if (engine->bm3 != nullptr)  return engine->bm3->pool(out);
-        if (engine->ink2 != nullptr) return engine->ink2->pool(out);
+    if (engine != nullptr && engine->ext != nullptr) {
+        return engine->ext->pool(out);
     }
     fn::runtime::pool_info p;
     if (engine == nullptr || !engine->rt.get_pool_info(p)) {

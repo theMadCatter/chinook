@@ -8,6 +8,8 @@
 #include "fn/qwen35/qwen35_types.h"
 #include "fn/borrowed/gguf_meta.h"
 #include "fn/runtime/think_budget.h"
+#include "fn/runtime/ngram_lookup.h"
+#include "fn/runtime/sampling_host.h"
 
 #include <algorithm>
 #include <atomic>
@@ -129,86 +131,10 @@ struct tp_pool {
     ~tp_pool() { shutdown(); }
 };
 
-// Sampling helper: builds filtered probability distribution over full vocab on host (used only when temp > 0)
-struct prob_entry {
-    int32_t id;
-    float   p;
-};
-
-int32_t sample_from_logits(const float * logits, int32_t V, const fnfl_sampling & s, std::mt19937_64 & rng,
-                           std::vector<float> * out_probs = nullptr) {
-    if (s.temperature <= 0.0f) {
-        int32_t best = 0;
-        float   bv   = logits[0];
-        for (int32_t i = 1; i < V; ++i) {
-            if (logits[i] > bv) { bv = logits[i]; best = i; }
-        }
-        if (out_probs) {
-            out_probs->assign(V, 0.0f);
-            (*out_probs)[best] = 1.0f;
-        }
-        return best;
-    }
-
-    const int32_t k = (s.top_k > 0 && s.top_k < V) ? s.top_k : std::min(V, 256);
-    std::vector<prob_entry> cand(V);
-    for (int32_t i = 0; i < V; ++i) cand[i] = {i, logits[i]};
-    std::nth_element(cand.begin(), cand.begin() + k, cand.end(),
-                     [](const prob_entry & a, const prob_entry & b) { return a.p > b.p; });
-    cand.resize(k);
-    std::sort(cand.begin(), cand.end(),
-              [](const prob_entry & a, const prob_entry & b) { return a.p > b.p; });
-
-    const float max_l = cand[0].p;
-    const float inv_t = 1.0f / s.temperature;
-    double sum = 0.0;
-    for (auto & e : cand) {
-        e.p = std::exp((e.p - max_l) * inv_t);
-        sum += e.p;
-    }
-    const float inv_sum = static_cast<float>(1.0 / sum);
-    for (auto & e : cand) e.p *= inv_sum;
-
-    // min_p filter
-    if (s.min_p > 0.0f && cand.size() > 1) {
-        const float thresh = cand[0].p * s.min_p;
-        size_t keep = 1;
-        while (keep < cand.size() && cand[keep].p >= thresh) ++keep;
-        cand.resize(keep);
-    }
-    // top_p filter
-    if (s.top_p > 0.0f && s.top_p < 1.0f && cand.size() > 1) {
-        float cum = 0.0f;
-        size_t keep = 0;
-        for (; keep < cand.size(); ++keep) {
-            cum += cand[keep].p;
-            if (cum >= s.top_p) { ++keep; break; }
-        }
-        cand.resize(std::max<size_t>(1, keep));
-    }
-
-    double rsum = 0.0;
-    for (const auto & e : cand) rsum += e.p;
-    const float rinv = static_cast<float>(1.0 / rsum);
-    for (auto & e : cand) e.p *= rinv;
-
-    if (out_probs) {
-        out_probs->assign(V, 0.0f);
-        for (const auto & e : cand) (*out_probs)[e.id] = e.p;
-    }
-
-    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    float u = dist(rng);
-    for (const auto & e : cand) {
-        u -= e.p;
-        if (u <= 0.0f) return e.id;
-    }
-    return cand.back().id;
-}
-
 // ---- Host-RAM state blob (fnfl_state_bytes / dump / adopt) ----
 // Layout: blob_header, then one equal-sized section per card c = 0..n_cards-1:
-//   for each FullAttn layer i (attn_idx order): K rows [0, pos), V rows [0, pos)   (FP16 [n_kv_card][head_dim] a row)
+//   for each FullAttn layer i (attn_idx order): K rows [0, pos), V rows [0, pos)   (FP16 [n_kv_card][head_dim] a row;
+//   kern::kv_row_bytes(fmt) per KV head with CHINOOK_QWEN35_KV_FMT, which header.kv_layout records)
 //   MTP (has_mtp only): K rows [0, mtp_pos), V rows [0, mtp_pos), then h_nextn row 0 (F32 [n_embd])
 //   gdn_state (F32 [n_gdn][v_head_card][d_state][d_state]), gdn_conv (F32 [n_gdn][d_conv - 1][conv_ch])
 constexpr uint32_t k_blob_magic   = static_cast<uint32_t>('Q') | (static_cast<uint32_t>('3') << 8) |
@@ -237,7 +163,8 @@ struct blob_header {
     int32_t  mtp_pos     = 0;
     int32_t  pending     = -1; // informational: adopt always resumes with pending = -1 (the next prefill samples)
     int32_t  n_tokens    = 0;  // == pos
-    int32_t  reserved    = 0;  // keeps the header free of padding (deterministic blob bytes)
+    int32_t  kv_layout   = 0;  // 0: FP16 KV + standard RoPE; else a hash of the opt-in KV format / RoPE scaling
+                               // (also keeps the header free of padding: deterministic blob bytes)
     uint64_t tok_hash    = 0;  // FNV-1a 64 of tokens [0, pos)
     int64_t  bytes       = 0;  // the whole blob, header included
 };
@@ -268,6 +195,7 @@ struct engine::impl {
     int32_t               burst_min = 0;     // a copy longer than spec_d is verified whole only from this many drafts on
     bool                  use_graph = true;
     bool                  use_mtp   = false;
+    kern::attn_cfg        acfg;              // opt-in KV format / RoPE scaling (CHINOOK_QWEN35_KV_FMT, CHINOOK_ROPE_*)
 
     // DFlash2 drafter (--fnfl-dflash2 <dir>): 5-layer block drafter on card 0 fed by target hidden-state taps.
     // Taps: cc.x_buf on card 0 (full D after every layer's FFN all-reduce) after target layer df2_rec_layer[i]
@@ -291,6 +219,8 @@ struct engine::impl {
     // Active slot state (single-slot v1; n_slots = 1)
     fnfl_sampling         samp;
     std::mt19937_64       rng{0};
+    fn::runtime::host_sampler sampler;
+    fn::runtime::ngram_lookup lookup;
     fn::think::tracker    think;
     std::vector<int32_t>  tokens;         // committed token history [0..pos-1]
     int32_t               pos       = 0;  // number of committed target KV/GDN positions
@@ -381,7 +311,7 @@ struct engine::impl {
         if (df2_taps) df2_tap(-1);
 
         // 2. 64 Transformer layers
-        const size_t kv_layer_stride  = static_cast<size_t>(n_ctx) * n_kv_card * hp.head_dim;
+        const size_t kv_layer_stride  = kern::kv_layer_u16(acfg.fmt, n_ctx, n_kv_card, hp.head_dim);
         const size_t gdn_s_stride     = static_cast<size_t>(v_head_card) * hp.ssm_d_state * hp.ssm_d_state;
         const size_t gdn_c_stride     = static_cast<size_t>(hp.ssm_d_conv - 1) * conv_ch;
         const size_t rec_k_stride     = static_cast<size_t>(k_max_verify) * g_card * hp.ssm_d_state;
@@ -407,10 +337,11 @@ struct engine::impl {
                 kern::attn_qkv_prep(cc.q_full, cc.k_tmp, cc.v_tmp, lw.attn_q_norm, lw.attn_k_norm,
                                     cc.q_buf, cc.gate_buf, kc, vc, cc.d_pos, 0, true,
                                     B, n_head_card, n_kv_card, hp.head_dim, hp.n_rot,
-                                    hp.rope_freq_base, hp.rms_eps, st);
+                                    hp.rope_freq_base, hp.rms_eps, st, acfg);
 
                 kern::attn_decode(cc.q_buf, cc.gate_buf, kc, vc, cc.attn_part, cc.attn_out,
-                                  cc.d_pos, B, n_head_card, n_kv_card, hp.head_dim, st);
+                                  cc.d_pos, B, n_head_card, n_kv_card, hp.head_dim, st,
+                                  acfg, hp.n_rot, hp.rope_freq_base);
 
                 kern::quantize_q8(cc.attn_out, cc.x_q8, B, n_head_card * hp.head_dim, st);
                 kern::qgemv_decode(lw.attn_out, cc.attn_out, cc.x_q8, cc.partial, B, st);
@@ -478,7 +409,7 @@ struct engine::impl {
         const int32_t D_card      = D / n_cards;
         const int32_t n_head_card = hp.n_head / n_cards;
         const int32_t n_kv_card   = hp.n_head_kv / n_cards;
-        const size_t  kv_layer_stride = static_cast<size_t>(n_ctx) * n_kv_card * hp.head_dim;
+        const size_t  kv_layer_stride = kern::kv_layer_u16(acfg.fmt, n_ctx, n_kv_card, hp.head_dim);
 
         // 1. Embed tokens -> cc.x_norm [B, D] (host_embd: run_mtp_rows already copied them in on this stream)
         if (use_host_embd) {
@@ -507,11 +438,12 @@ struct engine::impl {
         kern::attn_qkv_prep(cc.q_full, cc.k_tmp, cc.v_tmp, lw.attn_q_norm, lw.attn_k_norm,
                             cc.q_buf, cc.gate_buf, kc, vc, cc.d_mtp_pos, 0, true,
                             B, n_head_card, n_kv_card, hp.head_dim, hp.n_rot,
-                            hp.rope_freq_base, hp.rms_eps, st);
+                            hp.rope_freq_base, hp.rms_eps, st, acfg);
         if (!run_head) return; // KV fill done; the rest of the block only feeds the draft head
 
         kern::attn_decode(cc.q_buf, cc.gate_buf, kc, vc, cc.attn_part, cc.attn_out,
-                          cc.d_mtp_pos, 1, n_head_card, n_kv_card, hp.head_dim, st);
+                          cc.d_mtp_pos, 1, n_head_card, n_kv_card, hp.head_dim, st,
+                          acfg, hp.n_rot, hp.rope_freq_base);
         kern::quantize_q8(cc.attn_out, cc.x_q8, 1, n_head_card * hp.head_dim, st);
         kern::qgemv_decode(lw.attn_out, cc.attn_out, cc.x_q8, cc.partial, 1, st);
 
@@ -899,7 +831,7 @@ struct engine::impl {
         const int32_t v_head_card = hp.ssm_dt_rank / n_cards;
         const int32_t g_card      = hp.ssm_n_group / n_cards;
         const int32_t conv_ch     = (2 * g_card + v_head_card) * hp.ssm_d_state;
-        const size_t  kv_layer_stride = static_cast<size_t>(n_ctx) * n_kv_card * hp.head_dim;
+        const size_t  kv_layer_stride = kern::kv_layer_u16(acfg.fmt, n_ctx, n_kv_card, hp.head_dim);
         const size_t  gdn_s_stride    = static_cast<size_t>(v_head_card) * hp.ssm_d_state * hp.ssm_d_state;
         const size_t  gdn_c_stride    = static_cast<size_t>(hp.ssm_d_conv - 1) * conv_ch;
 
@@ -909,13 +841,12 @@ struct engine::impl {
             (void)cudaSetDevice(cc.device);
             const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
 
-            int32_t * d_tok = nullptr;
+            int32_t * d_tok = cc.d_prefill_tok;
             if (use_host_embd) {
                 // One CPU pass covers the chunk rows [0, T) and the shifted MTP rows [1, n_mtp + 1)
                 stage_host_embd(cc, tok_chunk, std::max(T, n_mtp > 0 ? n_mtp + 1 : 0));
                 upload_host_embd(cc, 0, T, cc.x_buf, st);
             } else {
-                (void)cudaMalloc(&d_tok, static_cast<size_t>(T + 1) * sizeof(int32_t));
                 (void)cudaMemcpyAsync(d_tok, tok_chunk, static_cast<size_t>(T) * sizeof(int32_t),
                                       cudaMemcpyHostToDevice, st);
                 if (n_cards == 2) {
@@ -958,9 +889,10 @@ struct engine::impl {
                     kern::attn_qkv_prep(cc.q_full, cc.k_tmp, cc.v_tmp, lw.attn_q_norm, lw.attn_k_norm,
                                         cc.q_buf, cc.gate_buf, kc, vc, nullptr, start_pos, false,
                                         T, n_head_card, n_kv_card, hp.head_dim, hp.n_rot,
-                                        hp.rope_freq_base, hp.rms_eps, st);
+                                        hp.rope_freq_base, hp.rms_eps, st, acfg);
                     kern::attn_prefill(cc.q_buf, cc.gate_buf, kc, vc, cc.attn_out, start_pos, T,
-                                       n_head_card, n_kv_card, hp.head_dim, st);
+                                       n_head_card, n_kv_card, hp.head_dim, st, acfg, cc.attn_part, hp.n_rot,
+                                       hp.rope_freq_base);
                     kern::qgemm_prefill(cc.blas, lw.attn_out, cc.attn_out, cc.partial, cc.w_f16, cc.a_f16, T, st);
                 } else {
                     kern::qgemm_prefill(cc.blas, lw.attn_qkv,  cc.x_norm, cc.qkv_buf, cc.w_f16, cc.a_f16, T, st);
@@ -1034,13 +966,9 @@ struct engine::impl {
                 }
 
                 // eh_proj over n_mtp rows: concat(rms_norm(embd, enorm), rms_norm(h, hnorm)) -> eh_proj
-                // Use cc.q_full (sized mr * n_head_card * 2 * 256 >= mr * 6144; wait: 2*D = 10240 -> allocate temp if needed!)
-                float * eh_tmp = nullptr;
-                (void)cudaMalloc(&eh_tmp, static_cast<size_t>(n_mtp) * 2 * D * sizeof(float));
                 kern::mtp_norm_concat(cc.x_norm, cc.x_buf, cc.mtp.enorm, cc.mtp.hnorm,
-                                      eh_tmp, nullptr, n_mtp, D, hp.rms_eps, st);
-                kern::qgemm_prefill(cc.blas, cc.mtp.eh_proj, eh_tmp, cc.x_buf, cc.w_f16, cc.a_f16, n_mtp, st);
-                (void)cudaFree(eh_tmp);
+                                      cc.mtp_eh, nullptr, n_mtp, D, hp.rms_eps, st);
+                kern::qgemm_prefill(cc.blas, cc.mtp.eh_proj, cc.mtp_eh, cc.x_buf, cc.w_f16, cc.a_f16, n_mtp, st);
 
                 // MTP block attention only needs K, V stored into MTP KV cache! (No FFN needed during prompt KV fill!)
                 const layer_weights & mlw = cc.mtp.block;
@@ -1054,7 +982,7 @@ struct engine::impl {
                 kern::attn_qkv_prep(cc.q_full, cc.k_tmp, cc.v_tmp, mlw.attn_q_norm, mlw.attn_k_norm,
                                     cc.q_buf, cc.gate_buf, mkc, mvc, nullptr, start_pos, false,
                                     n_mtp, n_head_card, n_kv_card, hp.head_dim, hp.n_rot,
-                                    hp.rope_freq_base, hp.rms_eps, st);
+                                    hp.rope_freq_base, hp.rms_eps, st, acfg);
             } else if (compute_last_logits) {
                 kern::copy_f32(cc.h_nextn, cc.x_norm + static_cast<size_t>(T - 1) * D, D, st);
             }
@@ -1070,36 +998,12 @@ struct engine::impl {
             }
 
             (void)cudaStreamSynchronize(st);
-            (void)cudaFree(d_tok);
         });
         if (!df2_err.empty()) {
             err = "qwen35: dflash2 prefill tap: " + df2_err;
             return false;
         }
         return true;
-    }
-
-    // ---- N-gram lookup drafter (--fnfl-lookup N) ----
-    int32_t try_lookup(int32_t cur_tok, int32_t max_d, int32_t * out_drafts) const {
-        if (lookup_n <= 0 || max_d <= 0) return 0;
-        const int32_t len = static_cast<int32_t>(tokens.size());
-        if (len < lookup_n) return 0;
-        // Match suffix [tokens[len - (lookup_n - 1) .. len - 1], cur_tok] against earlier history
-        const int32_t tail_len = lookup_n - 1;
-        for (int32_t i = len - lookup_n; i >= 0; --i) {
-            bool match = (tokens[i + tail_len] == cur_tok);
-            for (int32_t j = 0; match && j < tail_len; ++j) {
-                if (tokens[i + j] != tokens[len - tail_len + j]) match = false;
-            }
-            if (match) {
-                int32_t got = 0;
-                for (int32_t k = 0; k < max_d && (i + lookup_n + k) < len; ++k) {
-                    out_drafts[got++] = tokens[i + lookup_n + k];
-                }
-                if (got > 0) return got;
-            }
-        }
-        return 0;
     }
 
     void reset_gpu_state() {
@@ -1129,6 +1033,8 @@ struct engine::impl {
         pos       = 0;
         mtp_pos   = 0;
         pending   = -1;
+        budget    = 0;
+        gen_count = 0;
         bootstrap = false;
     }
 
@@ -1153,6 +1059,7 @@ struct engine::impl {
         h.d_state     = hp.ssm_d_state;
         h.conv_ch     = (2 * (hp.ssm_n_group / n_cards) + h.v_head_card) * hp.ssm_d_state;
         h.d_conv      = hp.ssm_d_conv;
+        h.kv_layout   = kv_layout_id();
         return h;
     }
 
@@ -1160,11 +1067,41 @@ struct engine::impl {
         return a.n_layer == b.n_layer && a.n_embd == b.n_embd && a.n_cards == b.n_cards && a.n_full == b.n_full &&
                a.n_gdn == b.n_gdn && a.has_mtp == b.has_mtp && a.has_dflash2 == b.has_dflash2 &&
                a.n_kv_card == b.n_kv_card && a.head_dim == b.head_dim && a.v_head_card == b.v_head_card &&
-               a.d_state == b.d_state && a.conv_ch == b.conv_ch && a.d_conv == b.d_conv;
+               a.d_state == b.d_state && a.conv_ch == b.conv_ch && a.d_conv == b.d_conv &&
+               a.kv_layout == b.kv_layout;
+    }
+
+    // 0 for the default (so FP16 blobs written before the opt-in switches still match), else an FNV-1a hash of every
+    // field that changes the KV rows' bytes (ignoring unused RoPE fields for the active mode)
+    int32_t kv_layout_id() const {
+        if (acfg.is_default()) return 0;
+        const fn::kv::rope_cfg & r = acfg.rope;
+        uint32_t f[8] = {static_cast<uint32_t>(acfg.fmt), static_cast<uint32_t>(r.mode), 0u, 0u, 0u, 0u, 0u, 0u};
+        if (r.mode == fn::kv::rope_yarn) {
+            std::memcpy(&f[2], &r.factor, 4);
+            f[3] = static_cast<uint32_t>(r.orig_ctx);
+            std::memcpy(&f[4], &r.beta_fast, 4);
+            std::memcpy(&f[5], &r.beta_slow, 4);
+        } else if (r.mode == fn::kv::rope_ntk) {
+            std::memcpy(&f[2], &r.factor, 4);
+            f[3] = static_cast<uint32_t>(r.orig_ctx);
+        } else if (r.mode == fn::kv::rope_dca) {
+            f[6] = static_cast<uint32_t>(r.dca_chunk);
+            f[7] = static_cast<uint32_t>(r.dca_local);
+        }
+        uint32_t h = 2166136261u;
+        for (uint32_t v : f) {
+            for (int b = 0; b < 4; ++b) {
+                h ^= (v >> (8 * b)) & 0xffu;
+                h *= 16777619u;
+            }
+        }
+        return static_cast<int32_t>(h & 0x7fffffffu) | 1;
     }
 
     size_t blob_kv_row_bytes() const {
-        return static_cast<size_t>(hp.n_head_kv / n_cards) * hp.head_dim * sizeof(uint16_t);
+        return static_cast<size_t>(hp.n_head_kv / n_cards) *
+               static_cast<size_t>(kern::kv_row_bytes(acfg.fmt, hp.head_dim));
     }
     size_t blob_gdn_s_bytes() const {
         return static_cast<size_t>(hp.n_gdn_layers()) * (hp.ssm_dt_rank / n_cards) * hp.ssm_d_state *
@@ -1280,7 +1217,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     int32_t n_ctx = params.n_ctx > 0 ? params.n_ctx : 32768;
     p_->n_cards   = n_cards;
     p_->n_ctx     = n_ctx;
-    const bool want_df2 = !params.config.dflash2_path.empty();
+    const bool want_df2 = params.config.spec_d != 0 && !params.config.dflash2_path.empty();
     if (want_df2) {
         // DFlash2 drafts a whole block per step: d = 7 (B = 8 verify) by default; an explicit --fnfl-spec-d is
         // honored within 1..7 (and later within the drafter's block_size - 1)
@@ -1288,7 +1225,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
                          ? std::max(1, std::min(k_max_verify - 1, params.config.spec_d))
                          : k_dflash2_spec_d;
     } else {
-        p_->spec_d = std::max(1, std::min(k_max_b - 1, params.config.spec_d));
+        p_->spec_d = std::max(0, std::min(k_max_b - 1, params.config.spec_d));
     }
     p_->lookup_n  = params.config.lookup > 0 ? params.config.lookup : 0;
     // Wide n-gram copy bursts (only with --fnfl-lookup): a copy of >= burst_min drafts is verified whole in one
@@ -1318,13 +1255,28 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         }
     }
 
+    kern::attn_cli_overrides attn_cli;
+    attn_cli.kv_format      = params.config.kv_format;
+    attn_cli.rope_scale     = params.config.rope_scale;
+    attn_cli.rope_factor    = params.config.rope_factor;
+    attn_cli.rope_orig_ctx  = params.config.rope_orig_ctx;
+    attn_cli.rope_dca_chunk = params.config.rope_dca_chunk;
+    attn_cli.rope_dca_local = params.config.rope_dca_local;
+
     uint64_t total_params = 0, total_bytes = 0;
-    if (!load_weights(params.model_path, params.config.draft_subset, n_cards, devices, n_ctx, want_host_embd,
-                      p_->hp, p_->host_embd, p_->cards, total_params, total_bytes, err)) {
+    const bool load_mtp = p_->spec_d > 0 && (!want_df2 || params.config.hybrid);
+    if (!load_weights(params.model_path, params.config.draft_subset, n_cards, devices, n_ctx, load_mtp,
+                      want_host_embd, p_->hp, p_->host_embd, p_->cards, total_params, total_bytes, err, &attn_cli,
+                      &params.lora_adapters)) {
         return false;
     }
     p_->use_host_embd = p_->host_embd.active();
-    p_->use_mtp = (p_->hp.n_nextn > 0) && p_->cards[0].mtp.present;
+    p_->use_mtp = (p_->spec_d > 0) && (p_->hp.n_nextn > 0) && p_->cards[0].mtp.present;
+    // the same switches the loader sized the KV cache with
+    if (!kern::attn_cfg_from_env(p_->hp, p_->acfg, err, &attn_cli)) return false;
+    if (!p_->acfg.is_default()) {
+        std::fprintf(stderr, "FNFL qwen35: opt-in attention: %s\n", kern::attn_cfg_describe(p_->acfg).c_str());
+    }
     p_->pool.init(n_cards, devices);
 
     // DFlash2 drafter (before graph capture: the target decode graphs record its tap copies)
@@ -1335,7 +1287,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         const int32_t dev1 = n_cards > 1 ? P.cards[1].device : dev0;
         std::string derr;
         if (!P.df2->init(params.config.dflash2_path, 1, dev0, params.config.dflash2_tap_pre, derr, dev1,
-                         params.config.dflash2_retrieve, 1)) {
+                         params.config.dflash2_retrieve, 1, params.config.dflash2_far_cap)) {
             err = "qwen35: dflash2 init (" + params.config.dflash2_path + "): " + derr;
             return false;
         }
@@ -1527,10 +1479,10 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
 
 fnfl_status engine::set_sampling(int32_t slot, const fnfl_sampling & params, std::string & err) {
     if (slot != 0) { err = "qwen35: only slot 0 supported"; return FNFL_BAD_REQUEST; }
-    p_->samp = params;
-    p_->rng.seed(params.seed);
+    if (!fn::runtime::host_penalties_check(params, err)) return FNFL_BAD_REQUEST;
     fn::think::config tc;
     tc.budget        = params.reasoning_budget;
+    tc.loop_detect   = params.reasoning_loop_detect;
     tc.open          = params.think_open;
     tc.close         = params.think_close;
     tc.ends          = params.think_ends;
@@ -1540,6 +1492,8 @@ fnfl_status engine::set_sampling(int32_t slot, const fnfl_sampling & params, std
     tc.lead          = params.think_lead;
     tc.tail          = params.think_tail;
     if (!fn::think::check(tc, err)) return FNFL_BAD_REQUEST;
+    p_->samp = params;
+    p_->rng.seed(params.seed);
     p_->think.reset(tc);
     return FNFL_OK;
 }
@@ -1623,15 +1577,22 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
     p_->tokens = std::move(full);
     if (n_processed) *n_processed = total - from;
 
-    // Sample bootstrap token from last prompt row's logits
-    if (p_->samp.temperature <= 0.0f) {
+    p_->sampler.reset();
+    p_->lookup.reset();
+    if (p_->samp.max_tokens == 0) {
+        p_->pending = -1;
+    } else if (p_->samp.temperature <= 0.0f && !fn::runtime::host_penalties_active(p_->samp)) {
         p_->pending = p_->best_greedy_row(0);
     } else {
         std::vector<float> logits;
         p_->gather_logits_row(0, logits);
-        p_->pending = sample_from_logits(logits.data(), p_->hp.n_vocab, p_->samp, p_->rng);
+        p_->pending = p_->sampler.sample(logits.data(), p_->hp.n_vocab, p_->samp, p_->rng, p_->tokens);
+        if (p_->pending < 0) {
+            p_->last_err = "qwen35: no finite candidate";
+            return FNFL_ERROR;
+        }
     }
-    p_->bootstrap = true;
+    p_->bootstrap = p_->samp.max_tokens != 0;
     p_->gen_count = 0;
     const int32_t room = p_->n_ctx - p_->pos;
     p_->budget = (p_->samp.max_tokens >= 0) ? std::min(p_->samp.max_tokens, room) : room;
@@ -1645,9 +1606,13 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
 fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     result = fnfl_step_result{};
     if (slot != 0) { p_->last_err = "qwen35: invalid slot"; return FNFL_BAD_REQUEST; }
-    if (p_->budget <= 0 || p_->pos >= p_->n_ctx - 1) {
+    if (p_->budget <= 0 || (!p_->bootstrap && p_->pos >= p_->n_ctx - 1)) {
         result.end = true;
         return FNFL_OK;
+    }
+    if (p_->pending < 0) {
+        p_->last_err = "qwen35: step without a prefill";
+        return FNFL_BAD_REQUEST;
     }
 
     // 1. Bootstrap step: emit the token already sampled from the last prompt token's logits
@@ -1690,7 +1655,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         // in the same batch-invariant decode pass; a copy only slightly longer than spec_d is cut to spec_d so the
         // common B <= spec_d + 1 step keeps its graph
         const int32_t want = std::min(room, std::max(p_->spec_d, p_->burst_max));
-        n_draft = p_->try_lookup(p_->pending, want, drafts);
+        n_draft = p_->lookup.propose(p_->tokens, p_->lookup_n, want, drafts, &p_->pending);
         if (n_draft > max_d && n_draft < p_->burst_min) n_draft = max_d;
         if (n_draft > 0) used_lookup = true;
     }
@@ -1764,7 +1729,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     int32_t bonus    = -1;
     std::vector<float> logits_row;
 
-    if (p_->samp.temperature <= 0.0f) {
+    if (p_->samp.temperature <= 0.0f && !fn::runtime::host_penalties_active(p_->samp)) {
         // Exact greedy verification
         for (int32_t j = 0; j < n_draft; ++j) {
             const int32_t t_tok = p_->best_greedy_row(j);
@@ -1779,10 +1744,15 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
             bonus = p_->best_greedy_row(n_draft);
         }
     } else {
-        // Exact stochastic verification against target distribution
+        // Exact verification against target distribution (sampled, or greedy with penalties)
         for (int32_t j = 0; j < n_draft; ++j) {
             p_->gather_logits_row(j, logits_row);
-            const int32_t t_tok = sample_from_logits(logits_row.data(), p_->hp.n_vocab, p_->samp, p_->rng);
+            const int32_t t_tok = p_->sampler.sample(logits_row.data(), p_->hp.n_vocab, p_->samp, p_->rng,
+                                                     p_->tokens, batch_toks, j + 1);
+            if (t_tok < 0) {
+                p_->last_err = "qwen35: no finite candidate";
+                return FNFL_ERROR;
+            }
             if (t_tok == drafts[j]) {
                 ++accepted;
             } else {
@@ -1792,7 +1762,12 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         }
         if (bonus < 0) {
             p_->gather_logits_row(n_draft, logits_row);
-            bonus = sample_from_logits(logits_row.data(), p_->hp.n_vocab, p_->samp, p_->rng);
+            bonus = p_->sampler.sample(logits_row.data(), p_->hp.n_vocab, p_->samp, p_->rng,
+                                       p_->tokens, batch_toks, n_draft + 1);
+            if (bonus < 0) {
+                p_->last_err = "qwen35: no finite candidate";
+                return FNFL_ERROR;
+            }
         }
     }
 
@@ -2159,6 +2134,28 @@ bool engine::pool(fnfl_pool_report & out) const {
     out.capacity_cells = p_->n_ctx;
     out.mapped[0]      = p_->pos;
     return true;
+}
+
+void register_engine() {
+    fn::engine_descriptor desc;
+    desc.arch_names          = {"qwen35"};
+    desc.err_prefix          = "qwen35";
+    desc.display_name        = "Qwen3.5";
+    desc.plan_name           = "qwen35";
+    desc.draft               = fn::draft_kind::bundled_mtp;
+    desc.default_spec_d_cuda = 4;
+    desc.default_spec_d_hip  = 3;
+    desc.dflash2_spec_d             = k_dflash2_spec_d;
+    desc.single_slot_only           = true;
+    desc.reject_explicit_multi_slot = false;
+    desc.supports_lora              = true;
+    desc.supports_lookup     = true;
+    desc.supports_host_embd  = true;
+    desc.supports_rope_cli   = true;
+    desc.uses_draft_subset   = true;
+    desc.has_spec_draft      = [](const fnfl_load_params &) { return true; };
+    desc.create              = []() { return std::make_unique<engine>(); };
+    fn::register_engine(std::move(desc));
 }
 
 } // namespace fn::qwen35

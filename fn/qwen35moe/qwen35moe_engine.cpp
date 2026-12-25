@@ -8,6 +8,8 @@
 #include "fn/qwen35moe/qwen35moe_types.h"
 #include "fn/borrowed/gguf_meta.h"
 #include "fn/runtime/think_budget.h"
+#include "fn/runtime/ngram_lookup.h"
+#include "fn/runtime/sampling_host.h"
 
 #include <algorithm>
 #include <atomic>
@@ -24,6 +26,7 @@
 #include <thread>
 
 #include <cuda_runtime.h>
+#include "fn/kernels/common/arch_caps.h"
 
 namespace fn::qwen35moe {
 namespace {
@@ -42,6 +45,23 @@ static_assert(k_dflash2_spec_d >= 1 && k_dflash2_spec_d <= k_max_verify - 1,
 
 // Default minimum n-gram copy length (draft tokens) that takes a verify wider than spec_d
 constexpr int32_t k_lookup_burst_min_default = 6;
+
+int32_t q35m_moe_blas_min(int device, int32_t n_expert) {
+    const char * en = std::getenv("FNFL_Q35M_MOE_BLAS");
+    if (en != nullptr && en[0] != '\0') {
+        if (en[0] == '0') {
+            return 0;
+        }
+    } else if (!fn::arch_caps::has_fp16_matrix_cores(device) || n_expert > 128) {
+        return 0;
+    }
+    const char * mn = std::getenv("FNFL_Q35M_MOE_BLAS_MIN");
+    if (mn != nullptr && mn[0] != '\0') {
+        const int v = std::atoi(mn);
+        return v > 0 ? v : 16;
+    }
+    return 16;
+}
 
 bool env_flag(const char * name) {
     const char * v = std::getenv(name);
@@ -129,83 +149,6 @@ struct tp_pool {
     ~tp_pool() { shutdown(); }
 };
 
-// Sampling helper: builds filtered probability distribution over full vocab on host (used only when temp > 0)
-struct prob_entry {
-    int32_t id;
-    float   p;
-};
-
-int32_t sample_from_logits(const float * logits, int32_t V, const fnfl_sampling & s, std::mt19937_64 & rng,
-                           std::vector<float> * out_probs = nullptr) {
-    if (s.temperature <= 0.0f) {
-        int32_t best = 0;
-        float   bv   = logits[0];
-        for (int32_t i = 1; i < V; ++i) {
-            if (logits[i] > bv) { bv = logits[i]; best = i; }
-        }
-        if (out_probs) {
-            out_probs->assign(V, 0.0f);
-            (*out_probs)[best] = 1.0f;
-        }
-        return best;
-    }
-
-    const int32_t k = (s.top_k > 0 && s.top_k < V) ? s.top_k : std::min(V, 256);
-    std::vector<prob_entry> cand(V);
-    for (int32_t i = 0; i < V; ++i) cand[i] = {i, logits[i]};
-    std::nth_element(cand.begin(), cand.begin() + k, cand.end(),
-                     [](const prob_entry & a, const prob_entry & b) { return a.p > b.p; });
-    cand.resize(k);
-    std::sort(cand.begin(), cand.end(),
-              [](const prob_entry & a, const prob_entry & b) { return a.p > b.p; });
-
-    const float max_l = cand[0].p;
-    const float inv_t = 1.0f / s.temperature;
-    double sum = 0.0;
-    for (auto & e : cand) {
-        e.p = std::exp((e.p - max_l) * inv_t);
-        sum += e.p;
-    }
-    const float inv_sum = static_cast<float>(1.0 / sum);
-    for (auto & e : cand) e.p *= inv_sum;
-
-    // min_p filter
-    if (s.min_p > 0.0f && cand.size() > 1) {
-        const float thresh = cand[0].p * s.min_p;
-        size_t keep = 1;
-        while (keep < cand.size() && cand[keep].p >= thresh) ++keep;
-        cand.resize(keep);
-    }
-    // top_p filter
-    if (s.top_p > 0.0f && s.top_p < 1.0f && cand.size() > 1) {
-        float cum = 0.0f;
-        size_t keep = 0;
-        for (; keep < cand.size(); ++keep) {
-            cum += cand[keep].p;
-            if (cum >= s.top_p) { ++keep; break; }
-        }
-        cand.resize(std::max<size_t>(1, keep));
-    }
-
-    double rsum = 0.0;
-    for (const auto & e : cand) rsum += e.p;
-    const float rinv = static_cast<float>(1.0 / rsum);
-    for (auto & e : cand) e.p *= rinv;
-
-    if (out_probs) {
-        out_probs->assign(V, 0.0f);
-        for (const auto & e : cand) (*out_probs)[e.id] = e.p;
-    }
-
-    std::uniform_real_distribution<float> dist(0.0f, 1.0f);
-    float u = dist(rng);
-    for (const auto & e : cand) {
-        u -= e.p;
-        if (u <= 0.0f) return e.id;
-    }
-    return cand.back().id;
-}
-
 // ---- Host-RAM state blob (fnfl_state_bytes / dump / adopt) ----
 // Layout: blob_header, then one equal-sized section per card c = 0..n_cards-1:
 //   for each FullAttn layer i (attn_idx order): K rows [0, pos), V rows [0, pos)   (FP16 [n_kv_card][head_dim] a row)
@@ -289,6 +232,8 @@ struct engine::impl {
     // Active slot state (single-slot v1; n_slots = 1)
     fnfl_sampling         samp;
     std::mt19937_64       rng{0};
+    fn::runtime::host_sampler sampler;
+    fn::runtime::ngram_lookup lookup;
     fn::think::tracker    think;
     std::vector<int32_t>  tokens;         // committed token history [0..pos-1]
     int32_t               pos       = 0;  // number of committed target KV/GDN positions
@@ -551,13 +496,28 @@ struct engine::impl {
         const int32_t mt       = moe_max_tiles(T, top_k, hp.n_expert, nb);
         const int32_t n_ff_c   = lw.exp_gate.rows;
         const bool    has_sh   = lw.has_shexp;
+        const int32_t blas_min = q35m_moe_blas_min(cc.device, hp.n_expert);
+        const bool    use_blas = prefill && blas_min > 0 && T >= 64 && cc.ev_route != nullptr;
+        const cudaStream_t cst = static_cast<cudaStream_t>(st);
 
-        // router (+ shared gate row) -> top-k weights, shared gate, expert tiles
+        // router (+ shared gate row) -> top-k weights, shared gate, expert tiles / grouped offsets
         kern::router_f32(lw.router, cc.x_norm, cc.router_logits, T, st);
-        kern::moe_route(cc.router_logits, T, hp.n_expert, top_k, hp.expert_norm, hp.expert_scale, has_sh, nb, mt,
-                        cc.moe_sel_e, cc.moe_sel_w, cc.moe_sh_w, cc.moe_tiles, cc.moe_tiles_n, st);
+        if (use_blas) {
+            kern::moe_route_grouped(cc.router_logits, T, hp.n_expert, top_k, hp.expert_norm, hp.expert_scale, has_sh,
+                                    nb, mt, blas_min, cc.moe_sel_e, cc.moe_sel_w, cc.moe_sh_w, cc.moe_tiles,
+                                    cc.moe_tiles_n, cc.moe_exp_cnt, cc.moe_exp_off, cc.moe_grp_tok, cc.moe_grp_slot,
+                                    st);
+            (void)cudaMemcpyAsync(cc.h_moe_cnt, cc.moe_exp_cnt,
+                                  static_cast<size_t>(hp.n_expert + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, cst);
+            (void)cudaMemcpyAsync(cc.h_moe_off, cc.moe_exp_off,
+                                  static_cast<size_t>(hp.n_expert) * sizeof(int32_t), cudaMemcpyDeviceToHost, cst);
+            (void)cudaEventRecord(static_cast<cudaEvent_t>(cc.ev_route), cst);
+        } else {
+            kern::moe_route(cc.router_logits, T, hp.n_expert, top_k, hp.expert_norm, hp.expert_scale, has_sh, nb, mt,
+                            cc.moe_sel_e, cc.moe_sel_w, cc.moe_sh_w, cc.moe_tiles, cc.moe_tiles_n, st);
+        }
 
-        // shared expert -> partial (unscaled; moe_combine applies sh_w)
+        // shared expert -> partial (unscaled; moe_combine applies sh_w). Overlaps with router D2H copy above.
         if (has_sh) {
             if (!prefill) {
                 kern::qgemv_swiglu_decode(lw.sh_gate, lw.sh_up, cc.x_norm, cc.x_q8, cc.ffn_g, cc.ffn_u, cc.sh_q8, T,
@@ -569,6 +529,28 @@ struct engine::impl {
                 kern::swiglu_f32(cc.ffn_g, cc.ffn_u, cc.ffn_g, T * lw.sh_gate.rows, st);
                 kern::qgemm_prefill(cc.blas, lw.sh_down, cc.ffn_g, cc.partial, cc.w_f16, cc.a_f16, T, st);
             }
+        }
+
+        if (use_blas) {
+            (void)cudaEventSynchronize(static_cast<cudaEvent_t>(cc.ev_route));
+            const int32_t cold_tiles = cc.h_moe_cnt[hp.n_expert];
+            if (cold_tiles > 0) {
+                kern::moe_gate_up(lw.exp_gate, lw.exp_up, cc.moe_tiles, cc.moe_tiles_n, cold_tiles, nb, cc.x_q8,
+                                  cc.moe_h, st);
+                kern::quantize_q8(cc.moe_h, cc.moe_hq8, T * top_k, n_ff_c, st);
+                kern::moe_down(lw.exp_down, cc.moe_tiles, cc.moe_tiles_n, cold_tiles, nb, cc.moe_hq8, cc.moe_y, st);
+            }
+            for (int32_t e = 0; e < hp.n_expert; ++e) {
+                const int32_t cnt = cc.h_moe_cnt[e];
+                if (cnt >= blas_min) {
+                    const int32_t off = cc.h_moe_off[e];
+                    kern::moe_prefill_expert_blas(cc.blas, lw.exp_gate, lw.exp_up, lw.exp_down, e, cnt, cc.x_norm,
+                                                  cc.moe_grp_tok + off, cc.moe_grp_slot + off, cc.moe_y, cc.w_f16,
+                                                  cc.a_f16, cc.moe_h, cc.mtp_eh, st);
+                }
+            }
+            kern::moe_combine(cc.moe_y, cc.moe_sel_w, cc.moe_sh_w, cc.partial, T, top_k, D, has_sh, st);
+            return;
         }
 
         // routed experts: h = silu(gate . x) * (up . x) per (token, expert) slot, Q8_1, down -> y, combine
@@ -1057,29 +1039,6 @@ struct engine::impl {
         return true;
     }
 
-    // ---- N-gram lookup drafter (--fnfl-lookup N) ----
-    int32_t try_lookup(int32_t cur_tok, int32_t max_d, int32_t * out_drafts) const {
-        if (lookup_n <= 0 || max_d <= 0) return 0;
-        const int32_t len = static_cast<int32_t>(tokens.size());
-        if (len < lookup_n) return 0;
-        // Match suffix [tokens[len - (lookup_n - 1) .. len - 1], cur_tok] against earlier history
-        const int32_t tail_len = lookup_n - 1;
-        for (int32_t i = len - lookup_n; i >= 0; --i) {
-            bool match = (tokens[i + tail_len] == cur_tok);
-            for (int32_t j = 0; match && j < tail_len; ++j) {
-                if (tokens[i + j] != tokens[len - tail_len + j]) match = false;
-            }
-            if (match) {
-                int32_t got = 0;
-                for (int32_t k = 0; k < max_d && (i + lookup_n + k) < len; ++k) {
-                    out_drafts[got++] = tokens[i + lookup_n + k];
-                }
-                if (got > 0) return got;
-            }
-        }
-        return 0;
-    }
-
     void reset_gpu_state() {
         const int32_t n_gdn       = hp.n_gdn_layers();
         const int32_t g_card      = hp.ssm_n_group / n_cards;
@@ -1107,6 +1066,8 @@ struct engine::impl {
         pos       = 0;
         mtp_pos   = 0;
         pending   = -1;
+        budget    = 0;
+        gen_count = 0;
         bootstrap = false;
     }
 
@@ -1259,7 +1220,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     int32_t n_ctx = params.n_ctx > 0 ? params.n_ctx : 32768;
     p_->n_cards   = n_cards;
     p_->n_ctx     = n_ctx;
-    const bool want_df2 = !params.config.dflash2_path.empty();
+    const bool want_df2 = params.config.spec_d != 0 && !params.config.dflash2_path.empty();
     if (want_df2) {
         // DFlash2 drafts a whole block per step: d = 7 (B = 8 verify) by default; an explicit --fnfl-spec-d is
         // honored within 1..7 (and later within the drafter's block_size - 1)
@@ -1267,7 +1228,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
                          ? std::max(1, std::min(k_max_verify - 1, params.config.spec_d))
                          : k_dflash2_spec_d;
     } else {
-        p_->spec_d = std::max(1, std::min(k_max_b - 1, params.config.spec_d));
+        p_->spec_d = std::max(0, std::min(k_max_b - 1, params.config.spec_d));
     }
     p_->lookup_n  = params.config.lookup > 0 ? params.config.lookup : 0;
     // Wide n-gram copy bursts (only with --fnfl-lookup): a copy of >= burst_min drafts is verified whole in one
@@ -1299,12 +1260,12 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     uint64_t total_params = 0, total_bytes = 0;
     // DFlash2 replaces the bundled MTP drafter: skip its weights and KV layer instead of loading them unused, unless
     // --fnfl-hybrid keeps MTP live beside DFlash2 (then the bundled block, when the file has one, loads as usual)
-    const bool load_mtp = !want_df2 || params.config.hybrid;
+    const bool load_mtp = (params.config.spec_d != 0) && (!want_df2 || params.config.hybrid);
     if (!load_weights(params.model_path, params.config.draft_subset, n_cards, devices, n_ctx, load_mtp,
-                      p_->hp, p_->cards, total_params, total_bytes, err)) {
+                      p_->hp, p_->cards, total_params, total_bytes, err, &params.lora_adapters)) {
         return false;
     }
-    p_->use_mtp = (p_->hp.n_nextn > 0) && p_->cards[0].mtp.present;
+    p_->use_mtp = (p_->spec_d > 0) && (p_->hp.n_nextn > 0) && p_->cards[0].mtp.present;
     p_->pool.init(n_cards, devices);
 
     // DFlash2 drafter (before graph capture: the target decode graphs record its tap copies)
@@ -1315,7 +1276,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
         const int32_t dev1 = n_cards > 1 ? P.cards[1].device : dev0;
         std::string derr;
         if (!P.df2->init(params.config.dflash2_path, 1, dev0, params.config.dflash2_tap_pre, derr, dev1,
-                         params.config.dflash2_retrieve, 1)) {
+                         params.config.dflash2_retrieve, 1, params.config.dflash2_far_cap)) {
             err = "qwen35moe: dflash2 init (" + params.config.dflash2_path + "): " + derr;
             return false;
         }
@@ -1505,10 +1466,10 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
 
 fnfl_status engine::set_sampling(int32_t slot, const fnfl_sampling & params, std::string & err) {
     if (slot != 0) { err = "qwen35moe: only slot 0 supported"; return FNFL_BAD_REQUEST; }
-    p_->samp = params;
-    p_->rng.seed(params.seed);
+    if (!fn::runtime::host_penalties_check(params, err)) return FNFL_BAD_REQUEST;
     fn::think::config tc;
     tc.budget        = params.reasoning_budget;
+    tc.loop_detect   = params.reasoning_loop_detect;
     tc.open          = params.think_open;
     tc.close         = params.think_close;
     tc.ends          = params.think_ends;
@@ -1518,6 +1479,8 @@ fnfl_status engine::set_sampling(int32_t slot, const fnfl_sampling & params, std
     tc.lead          = params.think_lead;
     tc.tail          = params.think_tail;
     if (!fn::think::check(tc, err)) return FNFL_BAD_REQUEST;
+    p_->samp = params;
+    p_->rng.seed(params.seed);
     p_->think.reset(tc);
     return FNFL_OK;
 }
@@ -1601,15 +1564,22 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
     p_->tokens = std::move(full);
     if (n_processed) *n_processed = total - from;
 
-    // Sample bootstrap token from last prompt row's logits
-    if (p_->samp.temperature <= 0.0f) {
+    p_->sampler.reset();
+    p_->lookup.reset();
+    if (p_->samp.max_tokens == 0) {
+        p_->pending = -1;
+    } else if (p_->samp.temperature <= 0.0f && !fn::runtime::host_penalties_active(p_->samp)) {
         p_->pending = p_->best_greedy_row(0);
     } else {
         std::vector<float> logits;
         p_->gather_logits_row(0, logits);
-        p_->pending = sample_from_logits(logits.data(), p_->hp.n_vocab, p_->samp, p_->rng);
+        p_->pending = p_->sampler.sample(logits.data(), p_->hp.n_vocab, p_->samp, p_->rng, p_->tokens);
+        if (p_->pending < 0) {
+            p_->last_err = "qwen35moe: no finite candidate";
+            return FNFL_ERROR;
+        }
     }
-    p_->bootstrap = true;
+    p_->bootstrap = p_->samp.max_tokens != 0;
     p_->gen_count = 0;
     const int32_t room = p_->n_ctx - p_->pos;
     p_->budget = (p_->samp.max_tokens >= 0) ? std::min(p_->samp.max_tokens, room) : room;
@@ -1623,9 +1593,13 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
 fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     result = fnfl_step_result{};
     if (slot != 0) { p_->last_err = "qwen35moe: invalid slot"; return FNFL_BAD_REQUEST; }
-    if (p_->budget <= 0 || p_->pos >= p_->n_ctx - 1) {
+    if (p_->budget <= 0 || (!p_->bootstrap && p_->pos >= p_->n_ctx - 1)) {
         result.end = true;
         return FNFL_OK;
+    }
+    if (p_->pending < 0) {
+        p_->last_err = "qwen35moe: step without a prefill";
+        return FNFL_BAD_REQUEST;
     }
 
     // 1. Bootstrap step: emit the token already sampled from the last prompt token's logits
@@ -1668,7 +1642,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         // in the same batch-invariant decode pass; a copy only slightly longer than spec_d is cut to spec_d so the
         // common B <= spec_d + 1 step keeps its graph
         const int32_t want = std::min(room, std::max(p_->spec_d, p_->burst_max));
-        n_draft = p_->try_lookup(p_->pending, want, drafts);
+        n_draft = p_->lookup.propose(p_->tokens, p_->lookup_n, want, drafts, &p_->pending);
         if (n_draft > max_d && n_draft < p_->burst_min) n_draft = max_d;
         if (n_draft > 0) used_lookup = true;
     }
@@ -1742,7 +1716,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     int32_t bonus    = -1;
     std::vector<float> logits_row;
 
-    if (p_->samp.temperature <= 0.0f) {
+    if (p_->samp.temperature <= 0.0f && !fn::runtime::host_penalties_active(p_->samp)) {
         // Exact greedy verification
         for (int32_t j = 0; j < n_draft; ++j) {
             const int32_t t_tok = p_->best_greedy_row(j);
@@ -1757,10 +1731,15 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
             bonus = p_->best_greedy_row(n_draft);
         }
     } else {
-        // Exact stochastic verification against target distribution
+        // Exact verification against target distribution (sampled, or greedy with penalties)
         for (int32_t j = 0; j < n_draft; ++j) {
             p_->gather_logits_row(j, logits_row);
-            const int32_t t_tok = sample_from_logits(logits_row.data(), p_->hp.n_vocab, p_->samp, p_->rng);
+            const int32_t t_tok = p_->sampler.sample(logits_row.data(), p_->hp.n_vocab, p_->samp, p_->rng,
+                                                     p_->tokens, batch_toks, j + 1);
+            if (t_tok < 0) {
+                p_->last_err = "qwen35moe: no finite candidate";
+                return FNFL_ERROR;
+            }
             if (t_tok == drafts[j]) {
                 ++accepted;
             } else {
@@ -1770,7 +1749,12 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         }
         if (bonus < 0) {
             p_->gather_logits_row(n_draft, logits_row);
-            bonus = sample_from_logits(logits_row.data(), p_->hp.n_vocab, p_->samp, p_->rng);
+            bonus = p_->sampler.sample(logits_row.data(), p_->hp.n_vocab, p_->samp, p_->rng,
+                                       p_->tokens, batch_toks, n_draft + 1);
+            if (bonus < 0) {
+                p_->last_err = "qwen35moe: no finite candidate";
+                return FNFL_ERROR;
+            }
         }
     }
 
@@ -2137,6 +2121,25 @@ bool engine::pool(fnfl_pool_report & out) const {
     out.capacity_cells = p_->n_ctx;
     out.mapped[0]      = p_->pos;
     return true;
+}
+
+void register_engine() {
+    fn::engine_descriptor desc;
+    desc.arch_names          = {"qwen35moe"};
+    desc.err_prefix          = "qwen35moe";
+    desc.display_name        = "Qwen3.5/3.6 MoE";
+    desc.plan_name           = "qwen35moe";
+    desc.draft               = fn::draft_kind::bundled_mtp;
+    desc.default_spec_d_cuda = 4;
+    desc.default_spec_d_hip  = 3;
+    desc.dflash2_spec_d      = k_dflash2_spec_d;
+    desc.single_slot_only    = true;
+    desc.supports_lora       = true;
+    desc.supports_lookup     = true;
+    desc.uses_draft_subset   = true;
+    desc.has_spec_draft      = [](const fnfl_load_params &) { return true; };
+    desc.create              = []() { return std::make_unique<engine>(); };
+    fn::register_engine(std::move(desc));
 }
 
 } // namespace fn::qwen35moe

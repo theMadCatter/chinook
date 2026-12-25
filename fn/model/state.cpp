@@ -50,6 +50,13 @@ int32_t index_owner(int32_t layer) {
 
 } // namespace
 
+int32_t resolve_prompt_chunk_rows(int32_t requested, bool single, bool expert_cache) {
+    if (valid_prompt_chunk_rows(requested)) {
+        return requested;
+    }
+    return single && !expert_cache ? one_card_prompt_rows(true) : prefill_stage_rows;
+}
+
 int64_t buffer_class::requested(int32_t card) const {
     int64_t n = 0;
     for (const part & p : parts) {
@@ -213,6 +220,20 @@ std::vector<buffer_class> state_classes(const state_params & p) {
         index.parts.push_back(one("L" + std::to_string(l) + " summaries", c, (int64_t)fn::qsa::summary_bytes(blocks)));
     }
     out.push_back(index);
+    if (p.qsa_cert) {
+        buffer_class index_coarse{"target index coarse (QSA_CERT)",
+                                  "qsa.h: SYM_INT8 coarse summaries coarse_bytes(cells / 4) (132 B/block) on the owner",
+                                  {}};
+        for (int32_t l = fn::full_attn_interval - 1; l < fn::n_layer; l += fn::full_attn_interval) {
+            if (!p.win.layer(l)) {
+                continue;
+            }
+            const int32_t c = index_owner(l);
+            index_coarse.parts.push_back(one("L" + std::to_string(l) + " coarse", c,
+                                             static_cast<int64_t>(fn::qsa::coarse_bytes(blocks))));
+        }
+        out.push_back(index_coarse);
+    }
     if (key_tier) {
         out.push_back(target_keys);
     }
@@ -236,6 +257,11 @@ std::vector<buffer_class> state_classes(const state_params & p) {
     draft_index.parts.push_back(both("select depth", 4));
     if (p.win.head) {
         out.push_back(draft_index);
+        if (p.qsa_cert) {
+            out.push_back({"draft index coarse (QSA_CERT)",
+                           "qsa.h: draft SYM_INT8 coarse summaries coarse_bytes(cells / 4) (132 B/block) on both cards",
+                           {both(dl + " coarse", static_cast<int64_t>(fn::qsa::coarse_bytes(blocks)))}});
+        }
     }
     if (key_tier && p.win.head) {
         out.push_back({"draft index keys (ME6)",
@@ -297,7 +323,9 @@ std::vector<buffer_class> state_classes(const state_params & p) {
          "qsa::attn::workspace_bytes",
          {both("HC sublayer (B <= 5)", (int64_t)fn::hc::workspace_bytes()),
           both("EX1 decode (B <= 5)", (int64_t)fn::experts::workspace_bytes()),
-          both("QSA select scratch", (int64_t)fn::qsa::workspace_bytes()), both("QSA select I/O (B <= 5)", select_io),
+          both("QSA select scratch",
+               (int64_t)fn::qsa::workspace_bytes(p.n_cells > 0 ? p.n_cells : fn::qsa::max_cells, p.qsa_cert)),
+          both("QSA select I/O (B <= 5)", select_io),
           both("EX1 grid table", (int64_t)fn::experts::grid_bytes),
           both("R2 layer activations (B <= 5)", (int64_t)layer_ws_bytes()),
           both("DP2 work (B <= 5)", (int64_t)dense_work_bytes()),
@@ -372,21 +400,22 @@ std::vector<buffer_class> state_classes(const state_params & p) {
         }
     }
     out.push_back(ck);
-    const bool single_res = p.single && !p.expert_cache;  // HR1: single-card resident only (not the expert cache)
-    const int64_t pf_slot = int64_t(single_res ? one_card_prompt_rows(true) : prefill_stage_rows) * fn::n_embd * 4;
+    const int32_t chunk_rows = resolve_prompt_chunk_rows(p.prompt_chunk_rows, p.single, p.expert_cache);
+    const int64_t pf_slot = int64_t(chunk_rows) * fn::n_embd * 4;
     out.push_back({"prefill staging (PF1)",
-                   "FC-PLE1 at prompt rows: two slots of 8,192 rows x 2,560 F32 (one chunk's PLE input e)",
+                   "FC-PLE1 at prompt rows: two slots of prompt_chunk_rows x n_embd F32 (one chunk's PLE input e)",
                    {p.single ? one("PLE staging slot 0", 0, pf_slot) : both("PLE staging slot 0", pf_slot),
                     p.single ? one("PLE staging slot 1", 0, pf_slot) : both("PLE staging slot 1", pf_slot)}});
     // PB1: the bulk prompt path's arena (fn/model/prompt.h: the streams, the messages, the family scratch) and the
     // replicas of the peer's HC and PLE coefficients (FC-PF3's replicated HC) and the draft's full norms
-    const int32_t arena_rows = single_res ? one_card_prompt_rows(true) : prompt_chunk_rows;  // HR1 (PR E)
+    const int32_t arena_rows = chunk_rows;
+    const int32_t arena_cells = p.n_cells > 0 ? p.n_cells : fn::qsa::max_cells;
     out.push_back({"prefill arena (PB1)",
-                   "prompt.h prompt_arena_bytes: S [8192][4][2560], embeddings, mixed rows, the partial, the prompt "
+                   "prompt.h prompt_arena_bytes: S [rc][4][D], embeddings, mixed rows, the partial, the prompt "
                    "messages (P, EMB, SEL, MOM, DMIX), PLE's full history, the family scratch",
                    {part{"prompt arena",
-                         {prompt_arena_bytes(arena_rows, arena_rows / 2, p.single, 0),
-                          prompt_arena_bytes(arena_rows, arena_rows / 2, p.single, 1)}}}});
+                         {prompt_arena_bytes(arena_rows, arena_rows / 2, p.single, 0, arena_cells),
+                          prompt_arena_bytes(arena_rows, arena_rows / 2, p.single, 1, arena_cells)}}}});
     out.push_back({ "HC and PLE replicas (PB1)",
                     "prompt.h prompt_replica_bytes: the peer's w_down, w_up and gamma of the 96 HC sublayers, its PLE "
                     "key, value, norms and taps, the draft's full enorm and hnorm",
@@ -399,7 +428,8 @@ bool slot_class(const std::string & name) {
     return pooled_class(name) || name == "GDN state" || name == "convolution histories" ||
            name == "round and pass (TG1)" || name == "draft round (DR1)" || name == "sampler (SM1)" ||
            name == "target index keys (ME6)" || name == "draft index keys (ME6)" || name == "KV tier (ME1)" ||
-           name == "index key windows (ME6)";
+           name == "index key windows (ME6)" || name == "target index coarse (QSA_CERT)" ||
+           name == "draft index coarse (QSA_CERT)";
 }
 
 bool pooled_class(const std::string & name) {
@@ -407,14 +437,17 @@ bool pooled_class(const std::string & name) {
            name == "draft index (SP2)";
 }
 
-std::vector<buffer_class> lane_classes() {
+std::vector<buffer_class> lane_classes(int32_t max_cells, int32_t max_lane_rows) {
+    const int32_t cells = max_cells > 0 ? max_cells : fn::qsa::max_cells;
+    const int32_t lrows =
+        resolve_lane1_rows(valid_prompt_chunk_rows(max_lane_rows) ? max_lane_rows : prefill_stage_rows);
     return {{"other-reader arena (MU1)",
-             "prompt.h prompt_arena_bytes(4096, 2048): the other-reader lane's streams, messages, PLE history and "
-             "family scratch",
-             {both("lane arena", prompt_arena_bytes(lane_rows, lane_half_rows))}},
+             "prompt.h prompt_arena_bytes(lane_rows, lane_rows / 2): the other-reader lane's streams, messages, PLE "
+             "history and family scratch",
+             {both("lane arena", prompt_arena_bytes(lrows, lrows / 2, false, 0, cells))}},
             {"other-reader staging (MU1)",
-             "FC-PLE1 at prompt rows: one slot of 4,096 rows x 2,560 F32 (the lane's chunk's PLE input e)",
-             {both("lane PLE staging", int64_t(lane_rows) * fn::n_embd * 4)}}};
+             "FC-PLE1 at prompt rows: one slot of lane_rows x n_embd F32 (the lane's chunk's PLE input e)",
+             {both("lane PLE staging", int64_t(lrows) * fn::n_embd * 4)}}};
 }
 
 int64_t vision_bplane_offset(int32_t rows) {

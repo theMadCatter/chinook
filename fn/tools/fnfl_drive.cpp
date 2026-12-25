@@ -186,6 +186,8 @@
 //        --ple-table lazy|full, anywhere after the command (PN1): the PLE table's residency in every model load;
 //            lazy (default, PN1 Amendment 1): the plain mapping and PL1's hints; full: read into RAM and pinned at
 //            the load; generate --evict-ple needs lazy
+//        --ple-gguf PATH (alias --fnfl-ple-gguf PATH), anywhere after the command: override per_layer_token_embd.weight
+//            from a standalone GGUF file (such as a BF16 PLE shard) on model loads
 
 #include "fn/fnfl.h"
 #include "fn/kernels/act/act_test.h"
@@ -208,6 +210,7 @@
 #include "fn/kernels/ple/ple_test.h"
 #include "fn/kernels/qsa/qa2_test.h"
 #include "fn/kernels/qsa/qsa_prompt_test.h"
+#include "fn/kernels/qsa/qsa.h"
 #include "fn/kernels/qsa/qsa_test.h"
 #include "fn/kernels/qsa/qsaj_test.h"
 #include "fn/kernels/samp/samp_ref.h"
@@ -545,15 +548,27 @@ int main(int argc, char ** argv) {
         printf("fnfl: commit %s\n", fnfl_build_commit());
         return 0;
     }
-    // PN1: --ple-table lazy|full anywhere after the command sets the residency of every model load; it is taken out
-    // of argv here so each command's own parsing is unchanged
+    // PN1: --ple-table lazy|full and --ple-gguf/--fnfl-ple-gguf PATH anywhere after the command set the residency and
+    // optional standalone PLE shard of every model load; taken out of argv here so each command's parsing is unchanged
     fn::runtime::ple_residency ple_table = fn::runtime::ple_residency::lazy;
+    std::string ple_gguf;
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--ple-table") == 0) {
             if (i + 1 >= argc || !fn::runtime::ple_residency_parse(argv[i + 1], ple_table)) {
                 fprintf(stderr, "%s: --ple-table is lazy or full\n", argv[0]);
                 return 2;
             }
+            for (int j = i; j + 2 <= argc; ++j) {
+                argv[j] = argv[j + 2];
+            }
+            argc -= 2;
+            --i;
+        } else if (strcmp(argv[i], "--ple-gguf") == 0 || strcmp(argv[i], "--fnfl-ple-gguf") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                fprintf(stderr, "%s: %s requires a file path\n", argv[0], argv[i]);
+                return 2;
+            }
+            ple_gguf = argv[i + 1];
             for (int j = i; j + 2 <= argc; ++j) {
                 argv[j] = argv[j + 2];
             }
@@ -607,6 +622,17 @@ int main(int argc, char ** argv) {
     if (so.k < 2 || so.k > 47 || so.groups < 0 || so.groups > 2) {
         fprintf(stderr, "%s: --split-layer is 2 .. 47 and --fnfl-split-groups 1 or 2\n", argv[0]);
         return 2;
+    }
+    // Feature #13: --fnfl-qsa-cert / --qsa-cert anywhere in argv enables SYM_INT8 certified exact QSA rejection
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--fnfl-qsa-cert") == 0 || strcmp(argv[i], "--qsa-cert") == 0) {
+            fn::qsa::set_cert_enabled(true);
+            for (int j = i; j + 1 <= argc; ++j) {
+                argv[j] = argv[j + 1];
+            }
+            argc -= 1;
+            --i;
+        }
     }
     // KV8: --kv-format bf16|q8 (or the server's --fnfl-kv-format) anywhere after the command, taken out of argv alike:
     // the target KV's format for the target commands, qa2-test, qsp-test and state-test mu1 (bf16 unless given).
@@ -837,8 +863,33 @@ int main(int argc, char ** argv) {
     }
 #ifdef FNFL_DRIVE_BENCH
     if (argc >= 2 && strcmp(argv[1], "qa-bench") == 0) {
-        const int device = argc >= 3 ? atoi(argv[2]) : 0;
-        return fnfl_qsa_bench(device, argc >= 4 ? argv[3] : "all", argc >= 5 ? argv[4] : "");
+        int device = 0;
+        std::string mode_s = "all";
+        std::string fixture_s;
+        int pos = 0;
+        for (int i = 2; i < argc; ++i) {
+            if (strcmp(argv[i], "--cert") == 0) {
+                if (mode_s != "dump-file") {
+                    mode_s = "cert";
+                }
+            } else if (strcmp(argv[i], "--dump-file") == 0 && i + 1 < argc) {
+                mode_s = "dump-file";
+                fixture_s = argv[++i];
+            } else if (strncmp(argv[i], "--dump-file=", 12) == 0) {
+                mode_s = "dump-file";
+                fixture_s = argv[i] + 12;
+            } else {
+                if (pos == 0) {
+                    device = atoi(argv[i]);
+                } else if (pos == 1) {
+                    mode_s = argv[i];
+                } else if (pos == 2) {
+                    fixture_s = argv[i];
+                }
+                ++pos;
+            }
+        }
+        return fnfl_qsa_bench(device, mode_s.c_str(), fixture_s.c_str());
     }
 #endif
     const std::string fx_hx7      = fn::cases::fixture_path("hx7-case");  // QA1's HX7 case
@@ -1268,6 +1319,7 @@ int main(int argc, char ** argv) {
         }
         fnfl_layer_test_args a;
         a.ple_table = ple_table;
+        a.ple_gguf  = ple_gguf;
         a.ref_decode = argv[2];
         a.ref_prompt = argv[3];
         a.out_dir = argv[4];
@@ -1324,6 +1376,7 @@ int main(int argc, char ** argv) {
             return 2;
         }
         a.ple_table = ple_table;
+        a.ple_gguf  = ple_gguf;
         a.ref_dir = pos[0];
         a.spread_json = pos[1];
         a.ids = pos[2];
@@ -1343,6 +1396,7 @@ int main(int argc, char ** argv) {
         fnfl_target_args a;
         a.kv_q8 = kv_q8; // KV8
         a.ple_table = ple_table;
+        a.ple_gguf  = ple_gguf;
         if (argc < 4 || argc == 6 || argc > 8 || (argc >= 7 && strcmp(argv[4], "nsys") != 0) ||
             (argc == 8 && strcmp(argv[7], "real") != 0)) {
             fprintf(stderr, "model-bench: IDS OUT [all|nsys [DEPTH B [real]]]\n");
@@ -1380,6 +1434,7 @@ int main(int argc, char ** argv) {
         fnfl_target_args a;
         a.kv_q8 = kv_q8; // KV8
         a.ple_table = ple_table;
+        a.ple_gguf  = ple_gguf;
         a.ids = argv[2];
         a.out_dir = argv[3];
         a.mode = argc >= 5 ? argv[4] : "real";
@@ -1438,6 +1493,7 @@ int main(int argc, char ** argv) {
         }
         fnfl_target_args a;
         a.ple_table = ple_table;
+        a.ple_gguf  = ple_gguf;
         a.joint_kl = argv[2];
         a.out_dir = argv[3];
         a.mode = argc >= 5 ? argv[4] : "real";
@@ -1451,6 +1507,7 @@ int main(int argc, char ** argv) {
         fnfl_target_args a;
         a.kv_q8 = kv_q8; // KV8
         a.ple_table = ple_table;
+        a.ple_gguf  = ple_gguf;
         std::vector<std::string> rest, pos;
         if (!draft_flags(argc, argv, 2, a, rest)) {
             return 2;
@@ -1518,6 +1575,7 @@ int main(int argc, char ** argv) {
         fnfl_target_args a;
         a.kv_q8 = kv_q8; // KV8
         a.ple_table = ple_table;
+        a.ple_gguf  = ple_gguf;
         std::vector<std::string> rest, pos;
         bool bad = !draft_flags(argc, argv, 2, a, rest);
         for (size_t i = 0; i < rest.size() && !bad; ++i) {
@@ -1551,6 +1609,7 @@ int main(int argc, char ** argv) {
         fnfl_target_args a;
         a.kv_q8 = kv_q8; // KV8
         a.ple_table = ple_table;
+        a.ple_gguf  = ple_gguf;
         std::vector<std::string> rest;
         if (!draft_flags(argc, argv, 2, a, rest) || rest.size() != (test ? 3u : 2u)) {
             fprintf(stderr, "%s: %sIDS OUT --draft-attention dense [--draft-subset FILE]\n", argv[1],
@@ -1570,6 +1629,7 @@ int main(int argc, char ** argv) {
         fnfl_target_args a;
         a.kv_q8     = kv_q8;
         a.ple_table = ple_table;
+        a.ple_gguf  = ple_gguf;
         apply_split(a, so, 2);
         std::vector<std::string> rest;
         if (!draft_flags(argc, argv, 2, a, rest)) {
@@ -1615,6 +1675,7 @@ int main(int argc, char ** argv) {
         fnfl_target_args a;
         a.kv_q8 = kv_q8; // KV8
         a.ple_table = ple_table;
+        a.ple_gguf  = ple_gguf;
         apply_split(a, so, so.leader ? 1 : 0);
         std::vector<std::string> rest, pos;
         if (!draft_flags(argc, argv, 2, a, rest)) {
@@ -1816,6 +1877,7 @@ int main(int argc, char ** argv) {
         fnfl_target_args a;
         a.kv_q8 = kv_q8; // KV8
         a.ple_table = ple_table;
+        a.ple_gguf  = ple_gguf;
         a.ids = argv[2];
         a.out_dir = argv[3];
         for (int i = 4; i < argc; ++i) {

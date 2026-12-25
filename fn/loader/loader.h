@@ -21,6 +21,7 @@
 // HC layouts and, for EX1, the pack permutation derived by index probes of pack_gate_up and pack_down), are hashed
 // with SHA-256 and compared with the hash of the GGUF slice read from the mapping.
 
+#include "fn/fnfl.h"
 #include "fn/kernels/experts/experts.h"
 #include "fn/kernels/experts/experts_cpu.h"
 #include "fn/loader/sha256.h"
@@ -38,6 +39,8 @@ namespace fn::loader {
 struct load_params {
     std::string model_path; // the first target shard
     std::string draft_path; // the MTP draft GGUF
+    std::string ple_gguf;   // optional standalone GGUF overriding per_layer_token_embd.weight
+    std::vector<fnfl_lora_adapter> lora_adapters; // optional GGUF LoRA adapters merged at load time
     int32_t device[2] = {0, 1};
     int32_t threads_per_card = 5;
     int64_t piece_bytes = int64_t(64) << 20;
@@ -59,6 +62,7 @@ struct load_params {
     int32_t vision_host_slice = 1;   // VISH
     int32_t vision_host_cpus = 0;    // VISH
     bool    vision_host_f16 = false; // VISH
+    int32_t vision_host_cache_mb = 1024; // VISH: host-RAM LRU cache budget for merged image embeddings (0 off)
     // MU1 (--parallel 2..4, resident TP): the slots; above one, each slot's own classes (fn/model/state.h slot_class)
     // and the shared KV pool (fn/model/kv_pool.h) at n_cells a slot, and the other-reader lane's classes. MXMU1: or 2
     // on one card with the expert cache and the host-backed tier: each slot's classes of its own, no pool or lane
@@ -66,6 +70,8 @@ struct load_params {
     // KV8 (--fnfl-kv-format q8, resident TP on two devices): the target KV in the 8-bit format (state_params::kv_q8);
     // pool_cells (more than one slot): the KV pool's physical cells, at least a slot's (0: a slot's)
     bool kv_q8 = false;
+    // Feature #13 (--fnfl-qsa-cert / CHINOOK_QSA_CERT=1): allocate SYM_INT8 coarse summaries & cert QSA scratch
+    bool qsa_cert = false;
     int32_t pool_cells = 0;
     // TTTS1: this box's window (fn/model/state.h): the tensors outside it are not placed (model::win)
     model::window          win;
@@ -78,6 +84,10 @@ struct load_params {
     // APF2 (prompt-tune): the weights alone, with no KV, state or exchange built on them, so a window may sit on one
     // device (both cards' halves there)
     bool                   weights_only = false;
+    // Skip loading, converting, and allocating the MTP draft block (blk.<n_layer>) when MTP drafting is disabled
+    bool                   skip_draft = false;
+    // Runtime prefill chunk size in rows (--fnfl-prompt-chunk; 0: build default / FNFL_SINGLE_CHUNK fallback)
+    int32_t                prompt_chunk_rows = 0;
 };
 
 // Wall times are measured with steady_clock on the host; busy times are summed over threads (thread-seconds).
@@ -172,6 +182,9 @@ bool pack_expert_entry(const model::model & m, const expert_layer & l, int32_t e
 // the opt-in Q2_0), their packed bytes on each card and the placement's Q8_0 bytes, and the cards' weight totals that
 // follow (open_model's; the target cache's pool is sized after them)
 std::string draft_expert_line(const model::model & m);
+// Summary lines of load-time tensor format conversions (excluding the host PLE table, which logs its own line),
+// grouped into target tensors and draft (blk.<n_layer>) tensors. Empty when no non-PLE tensors were converted.
+std::vector<std::string> conversion_lines(const model::model & m);
 // FMS5: the startup line on the target's BF16 router weights (every layer's ffn_gate_inp and ffn_gate_inp_shexp, from
 // the file mappings): how many the tensor-core router's BF16 to FP16 conversion does not keep exactly, below FP16's
 // normal range (2^-14) and beyond its range (65,504). Reported, not a gate (fn/kernels/dense/dense.h router_tc)

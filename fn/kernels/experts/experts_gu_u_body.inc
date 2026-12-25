@@ -25,7 +25,7 @@
     constexpr int32_t xs_off = U ? FAM::table + gu_u_sgrid_of<FAM> : gu_grid_len<F, FG, FU>();
     constexpr int32_t xm_off = xs_off + B * x_codes;
     constexpr int32_t red_off = xm_off + B * x_meta;
-    constexpr int32_t meta_off = red_off + red_bufs * B * 64 * red_stride * 4;
+    constexpr int32_t meta_off = red_off + gu_red_bufs<B>() * B * 64 * red_stride * 4;
     static_assert(xs_off % 16 == 0 && xm_off % 16 == 0 && red_off % 16 == 0 && meta_off % 16 == 0,
                   "16-byte aligned shared regions");
     const gu_smem_view<C> sv = {smem,
@@ -48,7 +48,7 @@
     // sectors). Thread i < 80 B takes run (b, j) = (i / 80, i % 80) of the rows. They land in shared memory after the
     // first weight chunks are issued.
     // the routed table (run-time data in the IQ2 body): a signed table is copied after the ring is primed
-    const gu_layout gl = gu_layout_of(U ? static_cast<fmt>(a.u_f) : F);
+    const gu_layout gl = FAM::n_f == 1 ? gu_layout_c<FAM::f0>() : gu_layout_of(U ? static_cast<fmt>(a.u_f) : F);
     const bool ex_iq3s =
         U ? (gu_u_sgrid_of<FAM> > 0 && (a.u_fg == int32_t(dfmt::iq3_s) || a.u_fu == int32_t(dfmt::iq3_s)))
           : extra_iq3s<F, FG, FU>();
@@ -225,7 +225,7 @@
                 const uint32_t mask = m.mask[unit_at(i) / n_group];
                 const int32_t tn = unit_at(i + 1);
                 const uint8_t * tile_next = tn >= 0 ? tile_of(fc, tn) : tile;
-                float * red_buf = sv.red + (red_bufs == 1 ? 0 : buf * B * 64 * red_stride);
+                float * red_buf = sv.red + (gu_red_bufs<B>() == 1 ? 0 : buf * B * 64 * red_stride);
 
                 // the d chunk: rows 0..7's d, converted where the chunk is taken (XB2 (c): held as words, it compiled
                 // to a copy right after the next unit's load, a wait long before the data was used)
@@ -369,7 +369,7 @@
                         });
                     }
                 } else {
-                    constexpr bool SPLIT = C::f == fmt::iq2_xs || C::f == fmt::iq2_s;
+                    constexpr bool SPLIT = gu_codec<C::f>::split;
                     constexpr bool SGN = signed_words(C::f);
                     const auto row_act = [&](int32_t b, uint32_t (&o)[8], float & d) {
                         const uint4 * xb = reinterpret_cast<const uint4 *>(sv.xs + b * x_codes);
@@ -417,9 +417,9 @@
                     glu_out<gu_warps, red_stride>(a, red_buf + w * 64 * red_stride, slot_of(m, u, w), t - u * n_group,
                                                   lane);
                 }
-#ifdef FNFL_PASCAL
-                __syncthreads();
-#endif
+                if constexpr (gu_red_bufs<B>() == 1) {
+                    __syncthreads();
+                }
             };
             // the ring's phase is a compile-time constant (R12): when a unit's chunks are a multiple of DEPTH every
             // unit starts at phase 0, so one copy of the unit body serves them all (EX2 B3: the executed code a launch

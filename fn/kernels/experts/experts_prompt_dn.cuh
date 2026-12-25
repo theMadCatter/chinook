@@ -53,13 +53,15 @@ template <bool X, fmt F> __global__ void __launch_bounds__(dn_threads, 1) ep_dow
         return;
     }
     uint32_t kv[4] = {0, 0, 0, 0};
-    if constexpr (F == fmt::iq4_nl) {
+    if constexpr (F == fmt::iq4_nl || F == fmt::iq4_xs) {
         const uint4 t = __ldg(reinterpret_cast<const uint4 *>(a.grids + kvalues_off));
-        kv[0] = t.x ^ 0x80808080u; // kvalues + 128 as unsigned bytes
-        kv[1] = t.y ^ 0x80808080u;
-        kv[2] = t.z ^ 0x80808080u;
-        kv[3] = t.w ^ 0x80808080u;
+        const uint32_t bias = F == fmt::iq4_nl ? 0x80808080u : 0u;
+        kv[0] = t.x ^ bias;
+        kv[1] = t.y ^ bias;
+        kv[2] = t.z ^ bias;
+        kv[3] = t.w ^ bias;
     }
+    const uint32_t * iq3s_g = reinterpret_cast<const uint32_t *>(a.grids + grid_off_iq3s);
     {
         const task_t tk = task_of(a.route.tasks, task);
         const int32_t nt = (tk.n + 7) >> 3;
@@ -135,7 +137,7 @@ template <bool X, fmt F> __global__ void __launch_bounds__(dn_threads, 1) ep_dow
                 const a_rows ar = {arow.even + j * a_tile, arow.odd + j * a_tile};
 #pragma unroll
                 for (int32_t cq = 0; cq < 4; ++cq) {
-                    mma_chunk_dyn<max_rt>(acc, nt, dn_chunk<F>(raw[P], kv, cq), ar, cq);
+                    mma_chunk_dyn<max_rt>(acc, nt, dn_chunk<F>(raw[P], kv, iq3s_g, cq), ar, cq);
                 }
             };
 #pragma unroll 1
@@ -193,7 +195,7 @@ template <bool X, fmt F> __global__ void __launch_bounds__(dn_threads, 1) ep_dow
                 const a_rows ar = {arow.even + j * a_tile, arow.odd + j * a_tile};
 #pragma unroll
                 for (int32_t cq = 0; cq < 4; ++cq) {
-                    mma_chunk<NT>(acc, dn_chunk<F>(raw[P], kv, cq), ar, cq);
+                    mma_chunk<NT>(acc, dn_chunk<F>(raw[P], kv, iq3s_g, cq), ar, cq);
                 }
             };
             for (int32_t g = 0; g < ep_n_col_groups; ++g) {

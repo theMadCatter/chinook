@@ -4,6 +4,7 @@
 #include "fn/kernels/hc/hc.h"
 #include "fn/kernels/round/round.h"
 #include "fn/model/layer.h"
+#include "fn/runtime/graph_launch.h"
 #include "fn/runtime/nvtx.h"
 
 #include <cuda_runtime.h>
@@ -129,7 +130,7 @@ bool joint_frame::init(model::model & m,
                                                     {&errs_[c], errs_bytes},
                                                     {&jd_[c], jd_bytes},
                                                     {&cu_[c], cu_bytes()},
-                                                    {&kw_[c], model::joint_kernel_ws_bytes()}};
+                                                    {&kw_[c], model::joint_kernel_ws_bytes(m.n_cells, m.qsa_cert)}};
         if (!cuda_ok(cudaSetDevice(m.device[c]), "cudaSetDevice", err)) {
             return false;
         }
@@ -147,7 +148,7 @@ bool joint_frame::init(model::model & m,
         lws_[c] = model::carve_layer_ws(ws_[c], fn::xchg::joint_rows);
         bytes_[c] =
             fn::xchg::joint_rings_card_bytes() + int64_t(ws_bytes + work_bytes + route_bytes + errs_bytes + jd_bytes +
-                                                         cu_bytes() + model::joint_kernel_ws_bytes());
+                                                         cu_bytes() + model::joint_kernel_ws_bytes(m.n_cells, m.qsa_cert));
         if (!cuda_ok(cudaDeviceSynchronize(), "joint frame init", err)) {
             return false;
         }
@@ -411,7 +412,7 @@ bool joint_frame::clear_after_error(std::string & err) {
         // TTTS3: the lanes' HC up run counters and the joint catch-up's, which every complete launch leaves at zero
         // (clear_workspaces' rule for the lone ones)
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-            !cuda_ok(cudaMemset(kw_[c], 0, model::joint_kernel_ws_bytes()), "joint kernel workspaces", err) ||
+            !cuda_ok(cudaMemset(kw_[c], 0, model::joint_kernel_ws_bytes(m_->n_cells, m_->qsa_cert)), "joint kernel workspaces", err) ||
             !cuda_ok(cudaMemset(lws_[c].hc_runs, 0, size_t(fn::xchg::max_lanes) * fn::hc::n_runs_card * 4),
                      "joint hc run counters", err) ||
             !cuda_ok(cudaMemset(cu_[c], 0, cu_runs_bytes), "joint catch-up run counters", err)) {
@@ -514,10 +515,11 @@ bool joint_frame::verify(target * const t[], int32_t n, const int32_t d[], const
     for (int32_t k = 0; k < n && !eager_; ++k) {
         t[k]->joint_start(sr[k]);
     }
-    for (int32_t c = 0; c < launches() && !eager_; ++c) {
-        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-            !cuda_ok(cudaGraphLaunch(static_cast<cudaGraphExec_t>(g->exec[c]), static_cast<cudaStream_t>(st_[c])),
-                     "joint graph launch", err)) {
+    if (!eager_) {
+        void * const jexec[2]   = {g->exec[0], launches() > 1 ? g->exec[1] : nullptr};
+        bool         ok_card[2] = {false, false};
+        if (!launch_graph_pair(launches(), m_->device, jexec, st_, nullptr, nullptr,
+                               "joint graph launch", ok_card, err)) {
             for (int32_t k = 0; k < n; ++k) {
                 t[k]->joint_abandon();
             }
@@ -598,10 +600,11 @@ bool joint_frame::front_verify(target * const        t[],
     for (int32_t k = 0; k < n && !eager_; ++k) {
         t[k]->joint_start(fr[k].sr);
     }
-    for (int32_t c = 0; c < launches() && !eager_; ++c) {
-        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-            !cuda_ok(cudaGraphLaunch(static_cast<cudaGraphExec_t>(g->exec[c]), static_cast<cudaStream_t>(st_[c])),
-                     "joint graph launch", err)) {
+    if (!eager_) {
+        void * const jexec[2]   = {g->exec[0], launches() > 1 ? g->exec[1] : nullptr};
+        bool         ok_card[2] = {false, false};
+        if (!launch_graph_pair(launches(), m_->device, jexec, st_, nullptr, nullptr,
+                               "joint graph launch", ok_card, err)) {
             for (int32_t k = 0; k < n; ++k) {
                 t[k]->front_abandon(fr[k]);
             }
@@ -675,10 +678,11 @@ bool joint_frame::front_forced(target * const      t[],
     for (int32_t k = 0; k < n && !eager_; ++k) {
         t[k]->joint_start(fr[k].sr);
     }
-    for (int32_t c = 0; c < launches() && !eager_; ++c) {
-        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-            !cuda_ok(cudaGraphLaunch(static_cast<cudaGraphExec_t>(g->exec[c]), static_cast<cudaStream_t>(st_[c])),
-                     "joint graph launch", err)) {
+    if (!eager_) {
+        void * const jexec[2]   = {g->exec[0], launches() > 1 ? g->exec[1] : nullptr};
+        bool         ok_card[2] = {false, false};
+        if (!launch_graph_pair(launches(), m_->device, jexec, st_, nullptr, nullptr,
+                               "joint graph launch", ok_card, err)) {
             for (int32_t k = 0; k < n; ++k) {
                 t[k]->front_abandon(fr[k]);
             }
@@ -761,10 +765,11 @@ bool joint_frame::forced(target * const t[],
     for (int32_t k = 0; k < n && !eager_; ++k) {
         t[k]->joint_start(sr[k]);
     }
-    for (int32_t c = 0; c < launches() && !eager_; ++c) {
-        if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-            !cuda_ok(cudaGraphLaunch(static_cast<cudaGraphExec_t>(g->exec[c]), static_cast<cudaStream_t>(st_[c])),
-                     "joint graph launch", err)) {
+    if (!eager_) {
+        void * const jexec[2]   = {g->exec[0], launches() > 1 ? g->exec[1] : nullptr};
+        bool         ok_card[2] = {false, false};
+        if (!launch_graph_pair(launches(), m_->device, jexec, st_, nullptr, nullptr,
+                               "joint graph launch", ok_card, err)) {
             return false;
         }
     }
@@ -955,15 +960,13 @@ bool joint_frame::draft(target * const t[], int32_t n, int32_t d, round_result r
         for (int32_t k = 0; k < n; ++k) {
             t[k]->joint_start(sr[k]);
         }
-        for (int32_t c = 0; c < launches() && launched; ++c) {
-            launched =
-                cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", lerr) &&
-                cuda_ok(cudaGraphLaunch(static_cast<cudaGraphExec_t>(g->exec[c]), static_cast<cudaStream_t>(st_[c])),
-                        "joint draft graph launch", lerr);
-            if (!launched && c == 0) {
-                err = lerr; // nothing launched: the members draft alone
-                return false;
-            }
+        void * const jexec[2]   = {g->exec[0], launches() > 1 ? g->exec[1] : nullptr};
+        bool         ok_card[2] = {false, false};
+        launched = launch_graph_pair(launches(), m_->device, jexec, st_, nullptr, nullptr,
+                                     "joint draft graph launch", ok_card, lerr);
+        if (!launched && !ok_card[0] && !ok_card[1]) {
+            err = lerr; // nothing launched: the members draft alone
+            return false;
         }
     }
     const auto t1 = std::chrono::steady_clock::now();
@@ -1177,15 +1180,13 @@ bool joint_frame::catchup(target * const t[], int32_t n, const int32_t rows[], r
         for (int32_t k = 0; k < n; ++k) {
             t[k]->joint_start(sr[k]);
         }
-        for (int32_t c = 0; c < launches() && launched; ++c) {
-            launched =
-                cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", lerr) &&
-                cuda_ok(cudaGraphLaunch(static_cast<cudaGraphExec_t>(g->exec[c]), static_cast<cudaStream_t>(st_[c])),
-                        "joint catch-up graph launch", lerr);
-            if (!launched && c == 0) {
-                err = lerr; // nothing launched: the members catch up alone
-                return false;
-            }
+        void * const jexec[2]   = {g->exec[0], launches() > 1 ? g->exec[1] : nullptr};
+        bool         ok_card[2] = {false, false};
+        launched = launch_graph_pair(launches(), m_->device, jexec, st_, nullptr, nullptr,
+                                     "joint catch-up graph launch", ok_card, lerr);
+        if (!launched && !ok_card[0] && !ok_card[1]) {
+            err = lerr; // nothing launched: the members catch up alone
+            return false;
         }
     }
     const auto t1 = std::chrono::steady_clock::now();

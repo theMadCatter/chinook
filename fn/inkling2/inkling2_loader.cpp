@@ -7,6 +7,7 @@
 #include "fn/inkling2/inkling2_kernels.cuh"
 #include "fn/inkling2/inkling2_types.h"
 #include "fn/borrowed/gguf_tensors.h"
+#include "fn/borrowed/lora_merge.h"
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
@@ -16,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <functional>
 #include <memory>
@@ -61,6 +63,7 @@ struct tensor_loc {
     fnfl_gguf_tensor   info;
     qfmt               fmt   = qfmt::unknown;
     const tensor_loc * scale = nullptr; // "<name>.scale" of a "<name>.weight" (llama.cpp's matmul weight scale)
+    mutable bool       used  = false;
 };
 
 int64_t tensor_nel(const tensor_loc & t) {
@@ -71,10 +74,69 @@ int64_t tensor_nel(const tensor_loc & t) {
     return n;
 }
 
+// the ggml_type id (ggml.h enum ggml_type) of a ggml_type_name spelling, either case; -1: not listed. Error messages
+// only: the loader itself goes by qfmt_from_name
+int32_t ggml_type_id(const std::string & name) {
+    struct entry {
+        const char * n;
+        int32_t      id;
+    };
+    static const entry k[] = {
+        {"f32", 0},      {"f16", 1},      {"q4_0", 2},      {"q4_1", 3},     {"q5_0", 6},     {"q5_1", 7},
+        {"q8_0", 8},     {"q8_1", 9},     {"q2_k", 10},     {"q3_k", 11},    {"q4_k", 12},    {"q5_k", 13},
+        {"q6_k", 14},    {"q8_k", 15},    {"iq2_xxs", 16},  {"iq2_xs", 17},  {"iq3_xxs", 18}, {"iq1_s", 19},
+        {"iq4_nl", 20},  {"iq3_s", 21},   {"iq2_s", 22},    {"iq4_xs", 23},  {"i8", 24},      {"i16", 25},
+        {"i32", 26},     {"i64", 27},     {"f64", 28},      {"iq1_m", 29},   {"bf16", 30},    {"tq1_0", 34},
+        {"tq2_0", 35},   {"mxfp4", 39},   {"nvfp4", 40},    {"q1_0", 41},    {"q2_0", 42},    {"iq1_xs", 64},
+        {"iq1_xxs", 65}, {"iq1_xxxs", 66},
+    };
+    std::string l = name;
+    for (char & ch : l) {
+        if (ch >= 'A' && ch <= 'Z') {
+            ch = static_cast<char>(ch - 'A' + 'a');
+        }
+    }
+    for (const entry & e : k) {
+        if (l == e.n) {
+            return e.id;
+        }
+    }
+    return -1;
+}
+
+// "ne=[2048, 768, 128]": the dims up to the last one above 1 (at least ne[0])
+std::string ne_str(const int64_t * ne) {
+    int nd = 1;
+    for (int d = 1; d < 4; ++d) {
+        if (ne[d] != 1) {
+            nd = d + 1;
+        }
+    }
+    std::string s = "ne=[";
+    for (int d = 0; d < nd; ++d) {
+        s += (d > 0 ? ", " : "") + std::to_string(ne[d]);
+    }
+    return s + "]";
+}
+
+// "blk.20.ffn_down_exps.weight: ggml type 6 / Q5_0, ne=[2048, 768, 128]"
+std::string tensor_desc(const tensor_loc & t) {
+    std::string up = t.info.type_name;
+    for (char & ch : up) {
+        if (ch >= 'a' && ch <= 'z') {
+            ch = static_cast<char>(ch - 'a' + 'A');
+        }
+    }
+    const int32_t id = ggml_type_id(t.info.type_name);
+    return t.info.name + ": ggml type " + (id >= 0 ? std::to_string(id) : std::string("?")) + " / " + up + ", " +
+           ne_str(t.info.ne);
+}
+
 struct gguf_file {
-    std::vector<std::string>                    paths;
-    std::vector<std::unique_ptr<mapped_shard>>  shards;
-    std::unordered_map<std::string, tensor_loc> tmap;
+    std::vector<std::string>                           paths;
+    std::vector<std::unique_ptr<mapped_shard>>         shards;
+    std::vector<std::unique_ptr<std::vector<uint8_t>>> lora_owned;
+    std::unordered_map<std::string, tensor_loc>        tmap;
     uint64_t                                    params = 0;
     uint64_t                                    bytes  = 0;
     std::string                                 arch;
@@ -275,6 +337,7 @@ float bf16_bits_to_f32(uint16_t b) {
 
 // elements [e0, e0 + n) of a float-typed tensor as F32
 bool f32_elems(const tensor_loc & t, int64_t e0, int64_t n, std::vector<float> & out) {
+    t.used = true;
     out.resize(static_cast<size_t>(n));
     for (int64_t i = 0; i < n; ++i) {
         const int64_t e = e0 + i;
@@ -306,12 +369,14 @@ bool add_vec(slab_builder & sb, const tensor_loc * t, int64_t e0, int64_t n, con
         return false;
     }
     if (t->fmt == qfmt::f32) {
+        t->used = true;
         sb.bind_f(p, sb.add_raw(t->base + 4 * e0, static_cast<size_t>(n) * 4));
         return true;
     }
     std::vector<float> v;
     if (!f32_elems(*t, e0, n, v)) {
-        err = std::string("inkling2: tensor ") + what + " is not a float type";
+        err = std::string("inkling2: tensor ") + what + " is not F32 / F16 / BF16 or too short (" + tensor_desc(*t) +
+              ", needs elements [" + std::to_string(e0) + ", " + std::to_string(e0 + n) + "))";
         return false;
     }
     std::vector<uint8_t> buf(v.size() * 4);
@@ -333,7 +398,8 @@ bool add_conv_vec(slab_builder & sb, const tensor_loc * t, int64_t ch0, int64_t 
     }
     std::vector<float> v;
     if (!f32_elems(*t, ch0 * L, n_ch * L, v)) {
-        err = std::string("inkling2: tensor ") + what + " is not a float type";
+        err = std::string("inkling2: tensor ") + what + " is not F32 / F16 / BF16 or too short (" + tensor_desc(*t) +
+              ")";
         return false;
     }
     const float inv_sc = std::sqrt(static_cast<float>((dynamic ? 2 : 1) * L + 1));
@@ -356,7 +422,7 @@ bool bind_dense_scale(slab_builder & sb, const tensor_loc * t, int32_t r0, int32
     const tensor_loc * sc = t->scale;
     if (sc == nullptr) {
         if (t->fmt == qfmt::nvfp4) {
-            err = std::string("inkling2: NVFP4 tensor ") + what + " has no .scale tensor";
+            err = std::string("inkling2: NVFP4 tensor ") + what + " has no .scale tensor (" + tensor_desc(*t) + ")";
             return false;
         }
         return true;
@@ -364,7 +430,8 @@ bool bind_dense_scale(slab_builder & sb, const tensor_loc * t, int32_t r0, int32
     const int64_t rows = t->info.ne[1] * std::max<int64_t>(1, t->info.ne[2]);
     const int64_t nel  = tensor_nel(*sc);
     if (sc->fmt != qfmt::f32 || (nel != 1 && nel != rows)) {
-        err = std::string("inkling2: the .scale of ") + what + " is not F32 scalar or one a row";
+        err = std::string("inkling2: the .scale of ") + what + " is not F32 scalar or one a row (" +
+              tensor_desc(*sc) + ", the weight has " + std::to_string(rows) + " rows)";
         return false;
     }
     if (nel == 1) {
@@ -382,20 +449,34 @@ bool fmt_ok(const tensor_loc * t) {
            (t->info.ne[0] % std::max(32, qfmt_block_elems(t->fmt))) == 0;
 }
 
+// why fmt_ok(t) is false: "missing tensor X", "unsupported X (<desc>)" or a row length its blocks do not divide
+std::string fmt_problem(const tensor_loc * t, const char * what) {
+    if (t == nullptr) {
+        return std::string("missing tensor ") + what;
+    }
+    const int32_t be = t->fmt == qfmt::unknown ? 0 : qfmt_block_elems(t->fmt);
+    if (be <= 0) {
+        return std::string("unsupported ") + what + " (" + tensor_desc(*t) + "): inkling2 has no decoder for this type";
+    }
+    return std::string("tensor ") + what + " (" + tensor_desc(*t) + "): row length " + std::to_string(t->info.ne[0]) +
+           " is not a multiple of " + std::to_string(std::max(32, be));
+}
+
 // rows [r0, r0 + n) of a matrix (ne[0] = cols)
 bool add_rows(slab_builder & sb, const tensor_loc * t, int32_t r0, int32_t n, qmat & m, std::string & err,
               const char * what, bool with_scale = true) {
     if (!fmt_ok(t)) {
-        err = std::string("inkling2: missing or unsupported tensor ") + what +
-              (t != nullptr ? " (" + t->info.type_name + ")" : std::string());
+        err = "inkling2: " + fmt_problem(t, what);
         return false;
     }
     const int32_t cols = static_cast<int32_t>(t->info.ne[0]);
     const int64_t rb   = qfmt_row_bytes(t->fmt, cols);
     if (r0 + n > t->info.ne[1] * t->info.ne[2]) {
-        err = std::string("inkling2: tensor ") + what + " has fewer rows than the model needs";
+        err = std::string("inkling2: tensor ") + what + " has fewer rows than the model needs (" + tensor_desc(*t) +
+              ", needs rows [" + std::to_string(r0) + ", " + std::to_string(r0 + n) + "))";
         return false;
     }
+    t->used = true;
     m      = {nullptr, t->fmt, n, cols, rb};
     sb.bind_q(m, sb.add_raw(t->base + static_cast<size_t>(r0) * static_cast<size_t>(rb), static_cast<size_t>(n) * rb));
     return !with_scale || bind_dense_scale(sb, t, r0, n, m, err, what);
@@ -413,12 +494,13 @@ bool add_scaled_rows(slab_builder & sb, const tensor_loc * t, int32_t r0, int32_
     }
     const int32_t cols = static_cast<int32_t>(t->info.ne[0]);
     if (r0 + n > t->info.ne[1] * t->info.ne[2]) {
-        err = std::string("inkling2: tensor ") + what + " has fewer rows than the model needs";
+        err = std::string("inkling2: tensor ") + what + " has fewer rows than the model needs (" + tensor_desc(*t) +
+              ", needs rows [" + std::to_string(r0) + ", " + std::to_string(r0 + n) + "))";
         return false;
     }
     std::vector<float> v;
     if (!f32_elems(*t, static_cast<int64_t>(r0) * cols, static_cast<int64_t>(n) * cols, v)) {
-        err = std::string("inkling2: legacy tensor ") + what + " is not a float type";
+        err = std::string("inkling2: legacy tensor ") + what + " is not F32 / F16 / BF16 (" + tensor_desc(*t) + ")";
         return false;
     }
     for (float & x : v) {
@@ -435,7 +517,7 @@ bool add_scaled_rows(slab_builder & sb, const tensor_loc * t, int32_t r0, int32_
 bool add_cols(slab_builder & sb, const tensor_loc * t, int32_t c0, int32_t n, qmat & m, std::string & err,
               const char * what) {
     if (!fmt_ok(t)) {
-        err = std::string("inkling2: missing or unsupported tensor ") + what;
+        err = "inkling2: " + fmt_problem(t, what);
         return false;
     }
     const int32_t cols = static_cast<int32_t>(t->info.ne[0]);
@@ -445,9 +527,11 @@ bool add_cols(slab_builder & sb, const tensor_loc * t, int32_t c0, int32_t n, qm
     }
     const int32_t be = std::max(32, qfmt_block_elems(t->fmt));
     if (c0 % be != 0 || n % be != 0) {
-        err = std::string("inkling2: tensor ") + what + " cannot be split at its blocks";
+        err = std::string("inkling2: tensor ") + what + " cannot be split at its blocks (" + tensor_desc(*t) +
+              ", columns [" + std::to_string(c0) + ", " + std::to_string(c0 + n) + "))";
         return false;
     }
+    t->used = true;
     const int64_t        src_rb = qfmt_row_bytes(t->fmt, cols);
     const int64_t        dst_rb = qfmt_row_bytes(t->fmt, n);
     const size_t         skip   = static_cast<size_t>(qfmt_row_bytes(t->fmt, c0));
@@ -716,6 +800,66 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
         }
     }
 
+    std::vector<std::string> lora_merged_names;
+    if (opt.lora_adapters != nullptr && !opt.lora_adapters->empty()) {
+        timespec lora_ts0{};
+        clock_gettime(CLOCK_MONOTONIC, &lora_ts0);
+        fnfl_lora_set loras;
+        if (!loras.open(*opt.lora_adapters, hp.arch, err)) {
+            return false;
+        }
+        for (const std::string & tname : loras.target_names()) {
+            if (gf.tmap.find(tname) == gf.tmap.end()) {
+                err = "inkling2: LoRA adapter targets missing tensor '" + tname + "'";
+                return false;
+            }
+        }
+        int32_t n_promoted = 0;
+        size_t  n_merged   = 0;
+        for (auto & kv : gf.tmap) {
+            tensor_loc & tl = kv.second;
+            if (!loras.has_target(kv.first)) {
+                continue;
+            }
+            if (tl.scale != nullptr) {
+                err = "inkling2: LoRA target '" + kv.first +
+                      "' has an external weight scale tensor (.scale), which is not supported for load-time merge";
+                return false;
+            }
+            const std::string src_type = tl.info.type_name;
+            std::string       dst_type = src_type;
+            if (fnfl_lora_set::dst_format_requires_imatrix(dst_type)) {
+                dst_type = "Q8_0";
+                ++n_promoted;
+            }
+            auto buf = std::make_unique<std::vector<uint8_t>>();
+            if (!loras.merge_tensor(kv.first, tl.base, src_type, dst_type, tl.info.ne[0], tl.info.ne[1],
+                                    std::max<int64_t>(1, tl.info.ne[2]), *buf, err)) {
+                return false;
+            }
+            tl.base       = buf->data();
+            tl.info.bytes = buf->size();
+            if (dst_type != src_type) {
+                tl.fmt              = qfmt::q8_0;
+                tl.info.type_name   = dst_type;
+                tl.info.block_elems = 32;
+                tl.info.block_bytes = 34;
+            }
+            gf.lora_owned.push_back(std::move(buf));
+            lora_merged_names.push_back(kv.first);
+            ++n_merged;
+        }
+        if (!loras.verify_all_consumed(err)) {
+            return false;
+        }
+        timespec lora_ts1{};
+        clock_gettime(CLOCK_MONOTONIC, &lora_ts1);
+        const double sec = (lora_ts1.tv_sec - lora_ts0.tv_sec) + (lora_ts1.tv_nsec - lora_ts0.tv_nsec) * 1e-9;
+        std::fprintf(stderr, "FNFL inkling2: LoRA merged %zu tensor(s) in %.2f s%s (%s)\n", n_merged, sec,
+                     n_promoted > 0 ? " (promoted imatrix-required tensors to Q8_0)" : "", loras.summary().c_str());
+        std::fflush(stderr);
+    }
+
     const int32_t D     = hp.n_embd;
     const int32_t hd    = hp.hd;
     const int32_t nq_c  = hp.n_head[0] / n_cards;
@@ -809,10 +953,18 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             lw.n_kv            = nkv_c;
             const std::string w = "layer " + std::to_string(il);
             auto T = [&](std::initializer_list<const char *> n, const char * sfx = "weight") { return gf.blk(il, n, sfx); };
+            // a helper's error without the layer (a missing tensor, say) gets "layer N: " after "inkling2: "
+            auto layer_fail = [&]() {
+                static const std::string k_pre = "inkling2: ";
+                if (err.compare(0, k_pre.size(), k_pre) == 0 && err.compare(k_pre.size(), w.size() + 1, w + ":") != 0) {
+                    err.insert(k_pre.size(), w + ": ");
+                }
+                return false;
+            };
 
             if (lw.is_swa) {
                 if (!add_vec(sb, T({"attn_norm"}), 0, D, lw.attn_norm, err, "attn_norm")) {
-                    return false;
+                    return layer_fail();
                 }
             } else {
                 if (!add_vec(sb, T({"attn_q_inp_norm", "attn_q_in_norm"}), 0, D, lw.q_in_norm, err, "attn_q_inp_norm") ||
@@ -822,7 +974,7 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                                      lw.k_dyn, err, "attn_k_conv_proj") ||
                     !add_scaled_rows(sb, T({"attn_v_conv_proj", "shortconv_v_dyn"}), kv0 * L, nkv_c * L, dyn_scale,
                                      lw.v_dyn, err, "attn_v_conv_proj")) {
-                    return false;
+                    return layer_fail();
                 }
             }
             if (!add_rows(sb, T({"attn_q"}), h0 * hd, nq_c * hd, lw.wq, err, "attn_q") ||
@@ -847,15 +999,15 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                 !add_vec(sb, T({"ffn_res_query", "ffn_res_score"}), 0, D, lw.ffn_res_q, err, "ffn_res_query") ||
                 !add_vec(sb, T({"ffn_norm"}), 0, D, lw.ffn_norm, err, "ffn_norm") ||
                 !add_rows(sb, T({"ffn_gate_inp"}), 0, E, lw.gate_inp, err, "ffn_gate_inp")) {
-                return false;
+                return layer_fail();
             }
             if (lw.wq.cols != D || lw.wo.rows != D || lw.wsink.cols != D || lw.gate_inp.cols != D) {
                 err = "inkling2: " + w + ": attention / router shapes differ from the model's";
-                return false;
+                return layer_fail();
             }
             if (const tensor_loc * pb = T({"exp_probs_b"}, "bias")) {
                 if (!add_vec(sb, pb, 0, E, lw.exp_probs_b, err, "exp_probs_b")) {
-                    return false;
+                    return layer_fail();
                 }
             }
             if (il > 0) {
@@ -863,11 +1015,11 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                 lw.attn_res_nq        = lw.is_swa ? 1 : 3;
                 if (rq == nullptr || rq->info.ne[0] * rq->info.ne[1] < static_cast<int64_t>(D) * lw.attn_res_nq) {
                     err = "inkling2: " + w + ": missing or short attn_res_query";
-                    return false;
+                    return layer_fail();
                 }
                 if (!add_vec(sb, rq, 0, static_cast<int64_t>(D) * lw.attn_res_nq, lw.attn_res_q, err,
                              "attn_res_query")) {
-                    return false;
+                    return layer_fail();
                 }
             }
             // the relative-bias table [(extent + 1) * n_rel], row d at d * n_rel, the padded row extent zero
@@ -880,7 +1032,7 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                 }
                 if (rb == nullptr) {
                     err = "inkling2: " + w + ": missing attn_rel_bias";
-                    return false;
+                    return layer_fail();
                 }
                 // detect the layout by shape: [n_rel, extent] (upstream) or [extent, n_rel] (transposed)
                 if (rb->info.ne[0] == hp.n_rel && rb->info.ne[1] != hp.n_rel) {
@@ -893,12 +1045,12 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                 if (ext <= 0 || ext != want) {
                     err = "inkling2: " + w + ": attn_rel_bias extent " + std::to_string(ext) + " != " +
                           std::to_string(want);
-                    return false;
+                    return layer_fail();
                 }
                 std::vector<float> src;
                 if (!f32_elems(*rb, 0, static_cast<int64_t>(ext) * hp.n_rel, src)) {
-                    err = "inkling2: attn_rel_bias is not a float type";
-                    return false;
+                    err = "inkling2: " + w + ": attn_rel_bias is not F32 / F16 / BF16 (" + tensor_desc(*rb) + ")";
+                    return layer_fail();
                 }
                 std::vector<uint8_t> buf(static_cast<size_t>(ext + 1) * hp.n_rel * 4, 0);
                 float *              dst = reinterpret_cast<float *>(buf.data());
@@ -918,10 +1070,17 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             const tensor_loc * ue = T({"ffn_up_exps"});
             const tensor_loc * de = T({"ffn_down_exps"});
             auto plan_exp = [&](const tensor_loc * t, exp_mat & m, int32_t rows, int32_t cols, const char * what) {
-                if (!fmt_ok(t) || t->info.ne[0] != cols || t->info.ne[1] != rows || t->info.ne[2] != E) {
-                    err = "inkling2: " + w + ": missing or unsupported " + what;
-                    return false;
+                if (!fmt_ok(t)) {
+                    err = "inkling2: " + w + ": " + fmt_problem(t, what);
+                    return layer_fail();
                 }
+                if (t->info.ne[0] != cols || t->info.ne[1] != rows || t->info.ne[2] != E) {
+                    err = "inkling2: " + w + ": " + what + " has the wrong shape (" + tensor_desc(*t) +
+                          "), expected ne=[" + std::to_string(cols) + ", " + std::to_string(rows) + ", " +
+                          std::to_string(E) + "]";
+                    return layer_fail();
+                }
+                t->used     = true;
                 m.fmt       = t->fmt;
                 m.rows      = rows;
                 m.cols      = cols;
@@ -934,8 +1093,8 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                 const tensor_loc * sc = t->scale;
                 if (sc == nullptr) {
                     if (t->fmt == qfmt::nvfp4) {
-                        err = "inkling2: " + w + ": NVFP4 " + what + " has no .scale tensor";
-                        return false;
+                        err = "inkling2: " + w + ": NVFP4 " + what + " has no .scale tensor (" + tensor_desc(*t) + ")";
+                        return layer_fail();
                     }
                     return true;
                 }
@@ -948,8 +1107,9 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                 } else if (sc->fmt == qfmt::f32 && sc->info.ne[0] == rows && sc->info.ne[1] == E && nel == int64_t(rows) * E) {
                     srows = rows;
                 } else {
-                    err = "inkling2: " + w + ": the .scale of " + what + " is not F32 scalar, per expert or per row";
-                    return false;
+                    err = "inkling2: " + w + ": the .scale of " + what + " is not F32 scalar, per expert or per row (" +
+                          tensor_desc(*sc) + ")";
+                    return layer_fail();
                 }
                 std::vector<float> hs(static_cast<size_t>(E) * srows);
                 if (nel == 1) {
@@ -970,23 +1130,23 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             if (gu != nullptr) {
                 lw.gu_fused = true;
                 if (!plan_exp(gu, lw.gate, 2 * n_ff, D, "ffn_gate_up_exps")) {
-                    return false;
+                    return layer_fail();
                 }
                 lw.gate.rows = n_ff;
             } else {
                 if (!plan_exp(ge, lw.gate, n_ff, D, "ffn_gate_exps") || !plan_exp(ue, lw.up, n_ff, D, "ffn_up_exps")) {
-                    return false;
+                    return layer_fail();
                 }
             }
             if (!plan_exp(de, lw.down, D, n_ff, "ffn_down_exps")) {
-                return false;
+                return layer_fail();
             }
             // loop controllers
             if (hp.loop && il >= hp.loop_start && il < hp.loop_end) {
                 lw.has_ctrl = true;
                 if (!add_vec(sb, T({"loop_msg_query"}), 0, static_cast<int64_t>(D) * k_ctrl, lw.msg_query, err,
                              "loop_msg_query")) {
-                    return false;
+                    return layer_fail();
                 }
                 static const char * names[k_ctrl] = {"q", "k", "v", "ffn"};
                 for (int32_t j = 0; j < k_ctrl; ++j) {
@@ -996,12 +1156,12 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
                     if (!add_rows(sb, T({dn.c_str()}), 0, rank, lw.ctrl[j].down, err, "loop ctrl_down") ||
                         !add_rows(sb, T({gn.c_str()}), 0, D, lw.ctrl[j].gain, err, "loop ctrl_gain") ||
                         !add_rows(sb, T({fn.c_str()}), 0, D, lw.ctrl[j].forget, err, "loop ctrl_forget")) {
-                        return false;
+                        return layer_fail();
                     }
                     if (lw.ctrl[j].down.cols != 2 * D || lw.ctrl[j].gain.cols != rank ||
                         lw.ctrl[j].forget.cols != rank) {
                         err = "inkling2: " + w + ": loop controller shapes";
-                        return false;
+                        return layer_fail();
                     }
                 }
             }
@@ -1052,6 +1212,7 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
     lr.swa_cells        = hp.n_swa + mr;
 
     size_t min_free = SIZE_MAX;
+    std::vector<size_t> free_c(static_cast<size_t>(n_cards), 0);
     std::vector<size_t> expert_bytes(static_cast<size_t>(n_cards), 0);
     for (int32_t c = 0; c < n_cards; ++c) {
         size_t fr = 0, tot = 0;
@@ -1064,23 +1225,33 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             const size_t cap  = static_cast<size_t>(opt.device_cap_mib) * k_mib;
             fr                = cap > used ? std::min(fr, cap - used) : 0;
         }
-        const size_t fixed = sbs[static_cast<size_t>(c)].cursor + act_bytes + conv_bytes + k_grid_bytes +
-                             static_cast<size_t>(opt.reserve_mib) * k_mib +
-                             static_cast<size_t>(n_swa_slots) * lr.swa_cells * kv_tok;
-        min_free = std::min(min_free, fr > fixed ? fr - fixed : 0);
+        const int32_t reserve_c = opt.reserve_mib + (c == 0 ? std::max(0, opt.draft_reserve_mib) : 0);
+        const size_t  fixed     = sbs[static_cast<size_t>(c)].cursor + act_bytes + conv_bytes + k_grid_bytes +
+                                  static_cast<size_t>(reserve_c) * k_mib +
+                                  static_cast<size_t>(n_swa_slots) * lr.swa_cells * kv_tok;
+        free_c[static_cast<size_t>(c)] = fr > fixed ? fr - fixed : 0;
+        min_free = std::min(min_free, free_c[static_cast<size_t>(c)]);
         for (const auto & ep : eplans[static_cast<size_t>(c)]) {
             expert_bytes[static_cast<size_t>(c)] += static_cast<size_t>(ep.ebytes) * (E / n_cards);
         }
     }
-    const size_t exp_max = *std::max_element(expert_bytes.begin(), expert_bytes.end());
-    const int32_t train  = hp.n_ctx_train > 0 ? hp.n_ctx_train : 131072;
-    int32_t       n_ctx  = opt.n_ctx;
+    const int32_t train    = hp.n_ctx_train > 0 ? hp.n_ctx_train : 131072;
+    int32_t       n_ctx    = opt.n_ctx;
     const size_t  full_tok = static_cast<size_t>(std::max(1, n_full_slots)) * kv_tok;
     if (n_ctx <= 0) {
-        const bool experts_fit = !opt.experts_host && exp_max + 4096ull * full_tok <= min_free;
+        bool   experts_fit = !opt.experts_host;
+        size_t room_min    = SIZE_MAX;
+        for (int32_t c = 0; c < n_cards; ++c) {
+            const size_t fc = free_c[static_cast<size_t>(c)];
+            const size_t ec = expert_bytes[static_cast<size_t>(c)];
+            if (ec + 4096ull * full_tok > fc) {
+                experts_fit = false;
+                break;
+            }
+            room_min = std::min(room_min, (fc - ec) / full_tok);
+        }
         if (experts_fit) {
-            const size_t room = (min_free - exp_max) / full_tok;
-            n_ctx = static_cast<int32_t>(std::min<size_t>({room, static_cast<size_t>(train), 262144}));
+            n_ctx = static_cast<int32_t>(std::min<size_t>({room_min, static_cast<size_t>(train), 262144}));
         } else {
             n_ctx = std::min(train, 32768);
         }
@@ -1092,23 +1263,50 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
         return false;
     }
     lr.n_ctx = n_ctx;
-    const size_t avail      = min_free - static_cast<size_t>(n_ctx) * full_tok;
-    size_t       exp_budget = opt.experts_host ? 0 : avail;
+    const size_t        kv_full = static_cast<size_t>(n_ctx) * full_tok;
+    std::vector<size_t> avail_c(static_cast<size_t>(n_cards), 0);
+    std::vector<size_t> exp_budget_c(static_cast<size_t>(n_cards), 0);
+    std::vector<size_t> cache_bytes_c(static_cast<size_t>(n_cards), 0);
+    bool                any_overflow = false;
+    for (int32_t c = 0; c < n_cards; ++c) {
+        const size_t ci  = static_cast<size_t>(c);
+        avail_c[ci]      = free_c[ci] - kv_full;
+        exp_budget_c[ci] = opt.experts_host ? 0 : avail_c[ci];
+        if (expert_bytes[ci] > exp_budget_c[ci]) {
+            any_overflow = true;
+        }
+    }
     // the CPU host-expert path: on, off, or auto (on when some card's experts overflow its budget); it places each
     // layer's experts whole (all on the card or all in host memory), the mapped path tensor by tensor
-    const bool cpu_exp = opt.cpu_experts > 0 || (opt.cpu_experts < 0 && exp_max > exp_budget);
-    // the LRU device cache of host experts (mapped path only): only when the experts overflow the cards (the all-host
-    // test mode: an explicit size only), so a model that fits is never affected. Auto: k_exp_cache_auto_mib, at most half the expert
-    // budget; an explicit size: at most the whole budget. The rest of the budget keeps its static layer placement.
-    size_t cache_bytes = 0;
-    if (!cpu_exp && opt.exp_cache_mib != 0 && exp_max > exp_budget) {
-        const bool   autosz = opt.exp_cache_mib < 0;
-        const size_t want   = static_cast<size_t>(autosz ? k_exp_cache_auto_mib : opt.exp_cache_mib) * k_mib;
-        if (opt.experts_host) {
-            cache_bytes = autosz ? 0 : std::min(want, avail); // the all-host test mode: only an explicit size
-        } else {
-            cache_bytes = std::min(want, autosz ? exp_budget / 2 : exp_budget);
-            exp_budget -= cache_bytes;
+    const bool cpu_exp = opt.cpu_experts > 0 || (opt.cpu_experts < 0 && any_overflow);
+    // the LRU device cache of host experts (mapped path only): sized per card so a card that fits stays 100% resident
+    // and small spills do not evict a full 2 GiB of static VRAM layers. Auto: k_exp_cache_auto_mib, capped at half the
+    // expert budget and at least 256 MiB / the card's overflow; an explicit size: at most the whole budget.
+    for (int32_t c = 0; c < n_cards; ++c) {
+        const size_t ci       = static_cast<size_t>(c);
+        const size_t overflow = expert_bytes[ci] > exp_budget_c[ci] ? expert_bytes[ci] - exp_budget_c[ci] : 0;
+        if (!cpu_exp && opt.exp_cache_mib != 0 && overflow > 0) {
+            const bool   autosz = opt.exp_cache_mib < 0;
+            const size_t want   = static_cast<size_t>(autosz ? k_exp_cache_auto_mib : opt.exp_cache_mib) * k_mib;
+            if (opt.experts_host) {
+                cache_bytes_c[ci] = autosz ? 0 : std::min(want, avail_c[ci]); // the all-host test mode: only an explicit size
+            } else if (autosz) {
+                const size_t cap = std::max<size_t>(256ull * k_mib, overflow);
+                cache_bytes_c[ci] = std::min({want, exp_budget_c[ci] / 2, cap});
+                exp_budget_c[ci] -= cache_bytes_c[ci];
+            } else {
+                cache_bytes_c[ci] = std::min(want, exp_budget_c[ci]);
+                exp_budget_c[ci] -= cache_bytes_c[ci];
+            }
+        }
+    }
+
+    if (!lora_merged_names.empty()) {
+        for (const std::string & tname : lora_merged_names) {
+            if (!gf.tmap[tname].used) {
+                err = "inkling2: LoRA target '" + tname + "' exists in GGUF but is not loaded by this engine";
+                return false;
+            }
         }
     }
 
@@ -1131,6 +1329,11 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             err = "inkling2: cublas init failed";
             return false;
         }
+#ifdef FNFL_PASCAL
+        (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_DEFAULT_MATH);
+#else
+        (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_TENSOR_OP_MATH);
+#endif
         const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
         uint8_t *          slab = nullptr;
         if (!dalloc(cc, slab, sb.cursor, "weights", err)) {
@@ -1203,6 +1406,8 @@ bool load_weights(const std::string & model_path, int32_t n_cards, const int32_t
             ep.dst->ptr = dtab;
             return true;
         };
+        const size_t exp_budget  = exp_budget_c[static_cast<size_t>(c)];
+        const size_t cache_bytes = cache_bytes_c[static_cast<size_t>(c)];
         for (size_t i = 0; i < plans.size();) {
             size_t j      = i + 1;
             size_t lbytes = static_cast<size_t>(plans[i].ebytes) * cc.exp_n;

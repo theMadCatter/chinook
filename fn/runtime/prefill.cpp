@@ -3,6 +3,7 @@
 #include "fn/kernels/ple/ple.h"
 #include "fn/model/pass.h"
 #include "fn/model/state.h"
+#include "fn/runtime/cartridge_store.h"
 #include "fn/runtime/state_blob.h"
 #include "fn/xchg/slow.h"
 
@@ -251,6 +252,8 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
                          (m.win.ple() ? ple_hist_bytes : 0) + (m.win.head ? carry_bytes : 0)) {
         return fail(err, "prefill: a checkpoint's size is not the PLE history's and the GDN states' (FC-ST1)");
     }
+    const int32_t chunk_rows =
+        model::valid_prompt_chunk_rows(m.prompt_chunk_rows) ? m.prompt_chunk_rows : pf_chunk_rows;
     for (int32_t c = 0; c < 2; ++c) {
         for (int32_t i = 0; i < int32_t(ck_.size()); ++i) {
             ck_[size_t(i)][size_t(c)] = ck->part_ptr(i, c);
@@ -264,10 +267,9 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
                 dev_[s][1] = dev_[s][0];
                 continue;
             }
-            // the staging part is pf_chunk_rows x 2,560 F32, 256-byte aligned (state.cpp)
+            // the staging part is chunk_rows x n_embd F32, 256-byte aligned (state.cpp)
             dev_[s][c] = reinterpret_cast<float *>(st->part_ptr(s, c));
-            const int32_t stage_rows = model::one_card_prompt_rows(m.single && !m.expert_cache);  // HR1
-            if (dev_[s][c] == nullptr || st->plan.parts[s].bytes[c] < int64_t(stage_rows) * E * 4) {
+            if (dev_[s][c] == nullptr || st->plan.parts[s].bytes[c] < int64_t(chunk_rows) * E * 4) {
                 return fail(err, "prefill: staging slot " + std::to_string(s) + " is not reserved");
             }
         }
@@ -299,7 +301,7 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
     }
     for (float *& h : host_) {
         void * p = nullptr;
-        if (!cuda_ok(cudaHostAlloc(&p, size_t(pf_chunk_rows) * E * 4, cudaHostAllocPortable), "pinned staging", err)) {
+        if (!cuda_ok(cudaHostAlloc(&p, size_t(chunk_rows) * E * 4, cudaHostAllocPortable), "pinned staging", err)) {
             return false;
         }
         h = static_cast<float *>(p);
@@ -312,15 +314,66 @@ bool prefiller::init(target & t, model::model & m, std::string & err) {
     if (x != nullptr && x->helper_cpus() != nullptr) {
         helper_cpus_ = *x->helper_cpus();
     }
-    // HR1 (PR E): one device's single-resident chunk (FNFL_SINGLE_CHUNK), the arena carved for it
-    const int32_t rows = model::one_card_prompt_rows(m.single && !m.expert_cache);
-    max_chunk_rows_    = rows;
-    if (rows != pf_chunk_rows) {
-        chunk_rows_ = rows;
-        fprintf(stderr, "FNFL HR1: one-card prompt chunk %d rows (FNFL_SINGLE_CHUNK)\n", rows);
-        return pp_->init(m, pc, dc, err, "prefill arena (PB1)", rows, rows / 2);
+    // Seed a deterministic non-zero fallback identity fingerprint from model/state config; fnfl_glue overrides
+    // this with the full SHA-256 fingerprint (GGUF content samples, LoRA, build commit, GPU arch, state config).
+    {
+        for (int32_t lane = 0; lane < 4; ++lane) {
+            xxh64_state hs;
+            xxh64_reset(hs, 0x4653423200000000ull + uint64_t(lane));
+            const char * backend =
+#ifdef FNFL_HIP
+                "hip";
+#else
+                "cuda";
+#endif
+            xxh64_update(hs, backend, std::strlen(backend) + 1);
+            xxh64_update(hs, &m.n_cells, sizeof(m.n_cells));
+            xxh64_update(hs, &chunk_rows, sizeof(chunk_rows));
+            xxh64_update(hs, &m.kv_q8, sizeof(m.kv_q8));
+            xxh64_update(hs, &m.qsa_cert, sizeof(m.qsa_cert));
+            xxh64_update(hs, &m.skip_draft, sizeof(m.skip_draft));
+            xxh64_update(hs, &m.single, sizeof(m.single));
+            xxh64_update(hs, &m.expert_cache, sizeof(m.expert_cache));
+            xxh64_update(hs, &m.win.lo, sizeof(m.win.lo));
+            xxh64_update(hs, &m.win.hi, sizeof(m.win.hi));
+            const uint8_t win_head = m.win.head ? 1 : 0;
+            xxh64_update(hs, &win_head, sizeof(win_head));
+            xxh64_update(hs, &ck_bytes_, sizeof(ck_bytes_));
+            for (const auto & f : m.files) {
+                if (f) {
+                    xxh64_update(hs, f->path().c_str(), f->path().size() + 1);
+                    const uint64_t sz = f->size();
+                    xxh64_update(hs, &sz, sizeof(sz));
+                }
+            }
+            for (const auto & ls : m.lora_stamps) {
+                xxh64_update(hs, ls.path.c_str(), ls.path.size() + 1);
+                xxh64_update(hs, &ls.scale, sizeof(ls.scale));
+                xxh64_update(hs, &ls.size, sizeof(ls.size));
+            }
+            const uint64_t d = xxh64_digest(hs);
+            std::memcpy(state_fp_ + size_t(lane) * 8, &d, 8);
+        }
+        if (!ctx_fp_nonzero(state_fp_)) {
+            state_fp_[0] = 1;
+        }
+    }
+    // Runtime prefill chunk size (--fnfl-prompt-chunk or FNFL_SINGLE_CHUNK), the arena carved for it
+    max_chunk_rows_ = chunk_rows;
+    chunk_rows_     = chunk_rows;
+    if (chunk_rows != pf_chunk_rows) {
+        fprintf(stderr, "FNFL: prefill chunk %d rows (halves up to %d)\n", chunk_rows, chunk_rows / 2);
+        return pp_->init(m, pc, dc, err, "prefill arena (PB1)", chunk_rows, chunk_rows / 2);
     }
     return pp_->init(m, pc, dc, err);
+}
+
+void prefiller::set_state_fingerprint(const uint8_t fp[32]) {
+    if (fp != nullptr) {
+        std::memcpy(state_fp_, fp, ctx_fp_bytes);
+    } else {
+        std::memset(state_fp_, 0, ctx_fp_bytes);
+    }
 }
 
 bool prefiller::set_options(int32_t short_read, int32_t chunk_rows, std::string & err) {
@@ -358,7 +411,7 @@ bool prefiller::loan_check(std::string & err) {
     // the largest chunk in both staging slots, the arena laid out for it (MX3: the cached one-half bound)
     std::vector<pf_chunk> two(2);
     two[0].rows = two[1].rows = chunk_rows_;
-    if (!pp_->layout(chunk_rows_, pf_max_half(chunk_rows_, legacy_ ? pf_split_rows : pf_cached_split_rows), err)) {
+    if (!pp_->layout(chunk_rows_, pf_max_half(chunk_rows_, pf_split_for(true, legacy_, max_chunk_rows_)), err)) {
         return false;
     }
     std::vector<model::byte_span> spans;
@@ -692,8 +745,8 @@ bool prefiller::run(target & t, pf_run_stats * st, std::string & err, const pref
     // ME3: a known-token short read (with the expert service, not the base arm): no staging, arena or loan. MX3: with
     // the expert service (not the base arm) a chunk of at most 4,096 rows runs as one half (the ring and its routing)
     model::expert_service * const xs = t.card(0).c.ex_service;
-    const int32_t split = xs != nullptr && !legacy_ ? pf_cached_split_rows : pf_split_rows;
-    const std::vector<pf_chunk> plan = plan_chunks(from, to, legacy_ ? pf_chunk_rows : chunk_rows_, split);
+    const int32_t split = pf_split_for(xs != nullptr, legacy_, max_chunk_rows_);
+    const std::vector<pf_chunk> plan = plan_chunks(from, to, legacy_ ? max_chunk_rows_ : chunk_rows_, split);
     tok_ = l.tok;
     pf_run_stats local;
     pf_run_stats & s = st != nullptr ? *st : local;
@@ -746,8 +799,8 @@ bool prefiller::run(target & t, pf_run_stats * st, std::string & err, const pref
             rh = std::max({rh, ch.half[0], ch.half[1]});
         }
         if (legacy_) {
-            rc = pf_chunk_rows;
-            rh = pf_half_rows;
+            rc = max_chunk_rows_;
+            rh = max_chunk_rows_ / 2;
         }
         if (!pp_->layout(rc, rh, err)) {
             return false;
@@ -1155,25 +1208,26 @@ bool prefiller::init_lane(target & t, std::string & err) {
     if (st == nullptr || m_->state_class("other-reader arena (MU1)") == nullptr) {
         return fail(err, "prefill: the other-reader lane's classes are not reserved (MU1)");
     }
+    const int32_t lrows = model::resolve_lane1_rows(max_chunk_rows_);
     for (int32_t c = 0; c < 2; ++c) {
         lane_dev_[c] = reinterpret_cast<float *>(st->part_ptr(0, c));
-        if (lane_dev_[c] == nullptr || st->plan.parts[0].bytes[c] < int64_t(model::lane_rows) * E * 4) {
+        if (lane_dev_[c] == nullptr || st->plan.parts[0].bytes[c] < int64_t(lrows) * E * 4) {
             return fail(err, "prefill: the other-reader lane's staging is not reserved");
         }
     }
     void * h = nullptr;
-    if (!cuda_ok(cudaHostAlloc(&h, size_t(model::lane_rows) * E * 4, cudaHostAllocPortable), "lane staging", err)) {
+    if (!cuda_ok(cudaHostAlloc(&h, size_t(lrows) * E * 4, cudaHostAllocPortable), "lane staging", err)) {
         return false;
     }
     lane_host_ = static_cast<float *>(h);
     pp2_ = std::make_unique<model::prompt_path>();
     model::pass_card * pc[2] = {&t.card(0), &t.card(1)};
     model::draft_card * dc[2] = {t.mtp_on() ? &t.draft(0) : nullptr, t.mtp_on() ? &t.draft(1) : nullptr};
-    return pp2_->init(*m_, pc, dc, err, "other-reader arena (MU1)", model::lane_rows, model::lane_half_rows);
+    return pp2_->init(*m_, pc, dc, err, "other-reader arena (MU1)", lrows, lrows / 2);
 }
 
 int32_t prefiller::lane_rows(int32_t lane) const {
-    return lane == 0 ? chunk_rows_ : lane == 1 && pp2_ != nullptr ? model::lane_rows : 0;
+    return lane == 0 ? chunk_rows_ : lane == 1 && pp2_ != nullptr ? model::resolve_lane1_rows(max_chunk_rows_) : 0;
 }
 
 bool prefiller::resident(target & t) const {
@@ -1637,8 +1691,8 @@ void prefiller::job_plan(int64_t                 from,
                          bool                    images) const {
     // as run(): MX3's one-half chunks with the expert service (not the base arm); ME3's short read (VIS1: never over
     // image rows)
-    const int32_t split = cached && !legacy_ ? pf_cached_split_rows : pf_split_rows;
-    plan = plan_chunks(from, to, legacy_ ? pf_chunk_rows : chunk_rows_, split);
+    const int32_t split = pf_split_for(cached, legacy_, max_chunk_rows_);
+    plan = plan_chunks(from, to, legacy_ ? max_chunk_rows_ : chunk_rows_, split);
     short_read          = !images && pf_short_read(from, to, short_read_, cached, legacy_);
 }
 
@@ -1671,8 +1725,8 @@ bool prefiller::job_hold(target & t, model::prompt_path & pp, const pf_chunk & c
     std::vector<model::byte_span> spans;
     const bool lent = xs->prompt_lent();
     if (lent) {
-        const int32_t rc = legacy_ ? pf_chunk_rows : ch.rows;
-        const int32_t rh = legacy_ ? pf_half_rows : std::max(ch.half[0], ch.half[1]);
+        const int32_t rc = legacy_ ? max_chunk_rows_ : ch.rows;
+        const int32_t rh = legacy_ ? max_chunk_rows_ / 2 : std::max(ch.half[0], ch.half[1]);
         if (!pp.layout(rc, rh, err)) {
             return false;
         }
@@ -2352,17 +2406,22 @@ bool prefiller::state_dump(target & t, uint8_t * dst, int64_t bytes, std::string
         return false;
     }
     const ledger & l = t.slot();
+    if (!ctx_fp_nonzero(state_fp_)) {
+        return fail(err, "state dump: engine identity fingerprint is unset");
+    }
     ctx_blob_head  h;
     h.fmt         = m_->kv_q8 ? int32_t(ctx_kv_fmt::resident_q8) : int32_t(ctx_kv_fmt::resident_bf16);
     h.cells       = m_->n_cells;
     h.n           = rows.n;
     h.key         = t.prompt_key(l.tok.data(), rows.n);
+    h.tok_xxh64   = xxh64(l.tok.data(), size_t(rows.n) * sizeof(int32_t));
     h.draft_n     = rows.draft_n;
     h.index_n     = rows.index_n;
     h.prompt_len  = int64_t(l.tok.size());
     h.cur         = l.cur;
     h.gdn_steps   = fn::round::gdn_steps(l.gdn);
     h.state_bytes = ck_bytes_;
+    std::memcpy(h.engine_fp, state_fp_, ctx_fp_bytes);
     ctx_blob_write(dst, h, secs);
     const model::slot_scope bind(*m_, t.slot_index()); // classes beside the slot, as clear_slot binds
     for (int32_t c = 0; c < 2; ++c) {
@@ -2416,7 +2475,7 @@ bool prefiller::state_adopt(target & t, const uint8_t * blob, int64_t bytes, con
         return false;
     }
     const ctx_kv_fmt fmt = m_->kv_q8 ? ctx_kv_fmt::resident_q8 : ctx_kv_fmt::resident_bf16;
-    if (!ctx_blob_adopt_check(h, secs, cls, m_->n_cells, fmt, ck_bytes_, err)) {
+    if (!ctx_blob_adopt_check(h, secs, cls, m_->n_cells, fmt, ck_bytes_, state_fp_, err)) {
         return false;
     }
     if (h.gdn_steps < 0 || h.gdn_steps > fn::round::gdn_max_steps) {
@@ -2431,10 +2490,15 @@ bool prefiller::state_adopt(target & t, const uint8_t * blob, int64_t bytes, con
         return fail(err, "state adopt: " + std::to_string(tokens.size()) + " prefix tokens for a blob of " +
                              std::to_string(h.n));
     }
-    const uint64_t pfx_key = image_rows{}.key(tokens.data(), h.n); // v1 blobs are text-only; ignore stale prior-slot images
+    const uint64_t pfx_key = image_rows{}.key(tokens.data(), h.n); // v1/v2 blobs are text-only; ignore stale prior-slot images
     if (pfx_key != h.key) {
         return fail(err, "state adopt: the prefix's key " + std::to_string(pfx_key) +
                              " is not the blob's " + std::to_string(h.key) + " at " + std::to_string(h.n));
+    }
+    const uint64_t pfx_xxh = xxh64(tokens.data(), size_t(h.n) * sizeof(int32_t));
+    if (pfx_xxh != h.tok_xxh64) {
+        return fail(err, "state adopt: the prefix's xxh64 " + std::to_string(pfx_xxh) +
+                             " is not the blob's " + std::to_string(h.tok_xxh64) + " at " + std::to_string(h.n));
     }
     const int32_t owner = t.slot_index();
     // the adopt owns the replacement: book and slot go empty first, so any later failure is only a
@@ -2459,8 +2523,7 @@ bool prefiller::state_adopt(target & t, const uint8_t * blob, int64_t bytes, con
                 continue;
             }
             if (sec.cls == ctx_cls_state) {
-                if (!cuda_ok(cudaMemcpyAsync(ck_[e][c], blob + sec.offset, size_t(sec.bytes), cudaMemcpyHostToDevice,
-                                             s),
+                if (!cuda_ok(cudaMemcpyAsync(ck_[e][c], blob + sec.offset, size_t(sec.bytes), cudaMemcpyDefault, s),
                              "state adopt: checkpoint", err)) {
                     return false;
                 }
@@ -2474,6 +2537,72 @@ bool prefiller::state_adopt(target & t, const uint8_t * blob, int64_t bytes, con
                                          cudaMemcpyHostToDevice, s),
                          "state adopt: part", err)) {
                 return false;
+            }
+        }
+        // Feature #13: rebuild SYM_INT8 coarse summaries from the adopted FP32 summaries so certified QSA stays exact.
+        if (m_->qsa_cert) {
+            const int32_t target_blocks = h.n / fn::qsa::ratio;
+            if (target_blocks > 0) {
+                const model::reserved_class * sc = m_->state_class("target index keys and summaries");
+                const model::reserved_class * cc = m_->state_class("target index coarse (QSA_CERT)");
+                if (sc != nullptr && cc != nullptr) {
+                    for (int32_t l = fn::full_attn_interval - 1; l < fn::n_layer; l += fn::full_attn_interval) {
+                        if (!m_->win.layer(l) || (l / fn::full_attn_interval) % 2 != c) {
+                            continue;
+                        }
+                        const std::string L = "L" + std::to_string(l);
+                        int32_t ps = -1, pc = -1;
+                        for (size_t i = 0; i < sc->plan.parts.size(); ++i) {
+                            if (sc->plan.parts[i].name == L + " summaries") {
+                                ps = static_cast<int32_t>(i);
+                                break;
+                            }
+                        }
+                        for (size_t i = 0; i < cc->plan.parts.size(); ++i) {
+                            if (cc->plan.parts[i].name == L + " coarse") {
+                                pc = static_cast<int32_t>(i);
+                                break;
+                            }
+                        }
+                        if (ps >= 0 && pc >= 0) {
+                            const float * summ = reinterpret_cast<const float *>(sc->part_ptr(ps, c));
+                            void * coarse = cc->part_ptr(pc, c);
+                            if (summ != nullptr && coarse != nullptr &&
+                                !fn::qsa::coarse_quantize(summ, coarse, 0, target_blocks, s)) {
+                                return fail(err, "state adopt: coarse_quantize target " + L);
+                            }
+                        }
+                    }
+                }
+            }
+            const int32_t draft_blocks = h.index_n / fn::qsa::ratio;
+            if (m_->win.head && draft_blocks > 0) {
+                const model::reserved_class * dsc = m_->state_class("draft index (SP2)");
+                const model::reserved_class * dcc = m_->state_class("draft index coarse (QSA_CERT)");
+                if (dsc != nullptr && dcc != nullptr) {
+                    const std::string dl = "L" + std::to_string(fn::n_layer);
+                    int32_t ps = -1, pc = -1;
+                    for (size_t i = 0; i < dsc->plan.parts.size(); ++i) {
+                        if (dsc->plan.parts[i].name == dl + " summaries") {
+                            ps = static_cast<int32_t>(i);
+                            break;
+                        }
+                    }
+                    for (size_t i = 0; i < dcc->plan.parts.size(); ++i) {
+                        if (dcc->plan.parts[i].name == dl + " coarse") {
+                            pc = static_cast<int32_t>(i);
+                            break;
+                        }
+                    }
+                    if (ps >= 0 && pc >= 0) {
+                        const float * summ = reinterpret_cast<const float *>(dsc->part_ptr(ps, c));
+                        void * coarse = dcc->part_ptr(pc, c);
+                        if (summ != nullptr && coarse != nullptr &&
+                            !fn::qsa::coarse_quantize(summ, coarse, 0, draft_blocks, s)) {
+                            return fail(err, "state adopt: coarse_quantize draft");
+                        }
+                    }
+                }
             }
         }
         if (!cuda_ok(cudaStreamSynchronize(s), "state adopt: sync", err)) {

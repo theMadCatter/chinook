@@ -43,6 +43,8 @@
 #include <string>
 #include <vector>
 
+struct fnfl_lora_adapter;
+
 // host + device helpers (the kernels and the CPU host-expert path share them)
 #if defined(__CUDACC__) || defined(__HIPCC__) || defined(__HIP__)
 #    define FN_INK_HD __host__ __device__ inline
@@ -73,9 +75,22 @@ enum class qfmt : int32_t {
     iq1_s   = 16,
     iq1_m   = 17,
     nvfp4   = 18, // ggml type 40: 64 weights, 4 UE4M3 sub-block scales + 32 bytes of E2M1 codes (needs a .scale)
+    q5_0    = 19, // ggml type 6: 32 weights, d (F16) + qh[4] (5th bits) + qs[16] (low nibbles), w = (q - 16) d
 };
 
-constexpr int32_t k_n_qfmt = 19;
+constexpr int32_t k_n_qfmt = 20;
+
+// ---- Q5_0 (ggml-common.h block_q5_0, ggml-quants.c dequantize_row_q5_0): block of 32 = d (F16) + qh[4] + qs[16],
+// 22 bytes, so blocks are only 2-byte aligned (read qh with byte or 16-bit loads, never one 32-bit load). qh is a
+// little-endian 32-bit mask: bit j is the 5th bit of weight j. Weight j < 16 is (qs[j] & 0xF) | (bit j << 4), weight
+// j + 16 is (qs[j] >> 4) | (bit (j + 16) << 4); both minus 16 (codes -16 .. 15) times d ----
+constexpr int32_t k_q5_0_block = 22;
+
+// bits 0..3 of h moved to bit 4 of bytes 0..3: the 5th bits of 4 consecutive weights, ready to OR into 4 packed
+// nibble bytes
+FN_INK_HD uint32_t q5_0_hbits4(uint32_t h) {
+    return ((h & 1u) << 4) | ((h & 2u) << 11) | ((h & 4u) << 18) | ((h & 8u) << 25);
+}
 
 // ---- NVFP4 (ggml-common.h block_nvfp4, ggml-quants.c dequantize_row_nvfp4): block of 64 = d[4] (UE4M3, one a
 // 16-weight sub-block) + qs[32]; sub-block s's weights j and j + 8 (j < 8) are the low and high nibbles of
@@ -108,6 +123,7 @@ inline int32_t qfmt_block_elems(qfmt f) {
         case qfmt::f16:
         case qfmt::bf16:    return 1;
         case qfmt::q4_0:
+        case qfmt::q5_0:
         case qfmt::q8_0:
         case qfmt::iq4_nl:  return 32;
         case qfmt::q2_0:    return 64;
@@ -133,6 +149,7 @@ inline int32_t qfmt_block_bytes(qfmt f) {
         case qfmt::f16:     return 2;
         case qfmt::bf16:    return 2;
         case qfmt::q4_0:    return 18;
+        case qfmt::q5_0:    return k_q5_0_block;
         case qfmt::q8_0:    return 34;
         case qfmt::iq4_nl:  return 18;
         case qfmt::q2_0:    return 18;
@@ -173,6 +190,7 @@ inline const char * qfmt_name(qfmt f) {
         case qfmt::iq1_s:   return "IQ1_S";
         case qfmt::iq1_m:   return "IQ1_M";
         case qfmt::nvfp4:   return "NVFP4";
+        case qfmt::q5_0:    return "Q5_0";
         default:            return "UNKNOWN";
     }
 }
@@ -188,7 +206,8 @@ inline qfmt qfmt_from_name(const std::string & s) {
     static const char * const names[k_n_qfmt] = {"f32",    "f16",    "bf16",    "q4_0",    "q8_0",   "q2_0",
                                                  "q4_k",   "q5_k",   "q6_k",    "iq4_nl",  "iq4_xs", "iq3_s",
                                                  "iq3_xxs", "iq2_xxs", "iq2_xs", "iq2_s",   "iq1_s",  "iq1_m",
-                                                 "nvfp4"};
+                                                 "nvfp4",  "q5_0"};
+    static_assert(static_cast<int32_t>(qfmt::q5_0) == k_n_qfmt - 1, "qfmt names: one per format, in enum order");
     for (int32_t i = 0; i < k_n_qfmt; ++i) {
         if (l == names[i]) {
             return static_cast<qfmt>(i);
@@ -519,18 +538,20 @@ struct load_result {
 };
 
 struct load_options {
-    int32_t n_ctx        = 0;     // 0: auto (the training context capped by memory)
-    int32_t reserve_mib  = 768;   // device memory left free after everything
-    int32_t n_ckpt       = 16;    // conv-state checkpoints
-    int32_t device_cap_mib = -1;  // a ceiling on each device's use; -1 none
-    bool    experts_host = false; // every expert in pinned host memory (testing)
-    int32_t cpu_experts  = 0;     // 0: off (default: GPU-mapped host experts + graphs), 1: on, -1: auto (on when experts overflow)
-                                  // experts are placed whole (device or host) so the CPU path can run it
+    int32_t n_ctx             = 0;     // 0: auto (the training context capped by memory)
+    int32_t reserve_mib       = 768;   // device memory left free after everything (every card)
+    int32_t draft_reserve_mib = 0;     // extra device memory reserved on card 0 only (DSpark drafter)
+    int32_t n_ckpt            = 16;    // conv-state checkpoints
+    int32_t device_cap_mib    = -1;    // a ceiling on each device's use; -1 none
+    bool    experts_host      = false; // every expert in pinned host memory (testing)
+    int32_t cpu_experts       = 0;     // 0: off (default: GPU-mapped host experts + graphs), 1: on, -1: auto (on when experts overflow)
+                                       // experts are placed whole (device or host) so the CPU path can run it
     // the LRU device cache of host experts (FNFL_INK_EXP_CACHE_MIB), MiB a card taken from the expert budget when the
     // experts overflow the cards (experts_host: an explicit size only); -1: auto (k_exp_cache_auto_mib = 2048 MiB,
-    // capped at half the expert budget — proven 2.1x faster on 594B Inkling-2-Small), 0: off. Never used with the CPU
-    // host-expert path or when every expert fits on the cards.
-    int32_t exp_cache_mib = -1;
+    // capped at half the expert budget and max(256 MiB, card overflow) so small spills do not evict 2 GiB of static
+    // VRAM layers), 0: off. Never used with the CPU host-expert path or when every expert fits on the card.
+    int32_t exp_cache_mib     = -1;
+    const std::vector<fnfl_lora_adapter> * lora_adapters = nullptr;
 };
 
 constexpr int32_t k_exp_cache_auto_mib = 2048;

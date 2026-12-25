@@ -3,6 +3,7 @@
 
 #include "fn/gemma4/gemma4_types.h"
 #include "fn/borrowed/gguf_tensors.h"
+#include "fn/borrowed/lora_merge.h"
 #include "fn/kernels/experts/grids.h"
 
 #include <cuda_runtime.h>
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <memory>
 #include <sys/mman.h>
@@ -53,13 +55,15 @@ struct tensor_loc {
     const uint8_t *  base = nullptr; // the tensor's bytes in the mapped shard
     fnfl_gguf_tensor info;
     qfmt             fmt  = qfmt::unknown;
+    mutable bool     used = false;
 };
 
 // one GGUF (all its shards) mapped and indexed by tensor name
 struct gguf_file {
-    std::vector<std::string>                    paths;
-    std::vector<std::unique_ptr<mapped_shard>>  shards;
-    std::unordered_map<std::string, tensor_loc> tmap;
+    std::vector<std::string>                           paths;
+    std::vector<std::unique_ptr<mapped_shard>>         shards;
+    std::vector<std::unique_ptr<std::vector<uint8_t>>> lora_owned;
+    std::unordered_map<std::string, tensor_loc>        tmap;
     uint64_t                                    params = 0;
     uint64_t                                    bytes  = 0;
 
@@ -175,6 +179,7 @@ struct slab_builder {
 
 // the matrix's rows [r0, r0 + n) (GGUF ne[0] = cols, ne[1] = rows), whole rows
 qmat rows_of(const tensor_loc & t, int32_t r0, int32_t n, slab_builder & sb, size_t & off) {
+    t.used             = true;
     const int32_t cols = static_cast<int32_t>(t.info.ne[0]);
     const int64_t rb   = qfmt_row_bytes(t.fmt, cols);
     off                = sb.add_raw(t.base + static_cast<size_t>(r0) * rb, static_cast<size_t>(n) * rb);
@@ -194,6 +199,7 @@ qmat rows_packed(const std::vector<std::pair<const tensor_loc *, std::pair<int32
     std::vector<uint8_t> buf(static_cast<size_t>(rows) * rb);
     size_t               d = 0;
     for (const auto & p : parts) {
+        p.first->used    = true;
         const size_t len = static_cast<size_t>(p.second.second) * rb;
         std::memcpy(buf.data() + d, p.first->base + static_cast<size_t>(p.second.first) * rb, len);
         d += len;
@@ -204,6 +210,7 @@ qmat rows_packed(const std::vector<std::pair<const tensor_loc *, std::pair<int32
 
 // the matrix's columns [c0, c0 + n) of every row (row-parallel split), repacked
 qmat cols_of(const tensor_loc & t, int32_t c0, int32_t n, slab_builder & sb, size_t & off) {
+    t.used             = true;
     const int32_t cols = static_cast<int32_t>(t.info.ne[0]);
     const int32_t rows = static_cast<int32_t>(t.info.ne[1]);
     if (c0 == 0 && n == cols) {
@@ -245,6 +252,10 @@ void free_card(card_ctx & c) {
             (void) cudaGraphExecDestroy(static_cast<cudaGraphExec_t>(g));
             g = nullptr;
         }
+    }
+    if (c.ev_route != nullptr) {
+        (void) cudaEventDestroy(static_cast<cudaEvent_t>(c.ev_route));
+        c.ev_route = nullptr;
     }
     if (c.blas != nullptr) {
         cublasDestroy(static_cast<cublasHandle_t>(c.blas));
@@ -301,6 +312,10 @@ void free_card(card_ctx & c) {
     dfree(c.sel_w);
     dfree(c.tiles);
     dfree(c.tiles_n);
+    dfree(c.moe_exp_cnt);
+    dfree(c.moe_exp_off);
+    dfree(c.moe_grp_tok);
+    dfree(c.moe_grp_slot);
     dfree(c.moe_hq);
     dfree(c.moe_y);
     dfree(c.logits);
@@ -340,11 +355,14 @@ void free_card(card_ctx & c) {
     hfree(c.h_argmax_id);
     hfree(c.h_argmax_v);
     hfree(c.h_drafts);
+    hfree(c.h_moe_cnt);
+    hfree(c.h_moe_off);
 }
 
 bool load_weights(const std::string & model_path, const std::string & draft_path, int32_t n_cards,
                   const int32_t * devices, int32_t n_ctx, int32_t swa_slack, hparams & hp, ahparams & ahp,
-                  std::vector<card_ctx> & cards, load_result & lr, std::string & err) {
+                  std::vector<card_ctx> & cards, load_result & lr, std::string & err,
+                  const std::vector<fnfl_lora_adapter> * lora_adapters) {
     if (n_cards != 1 && n_cards != 2) {
         err = "gemma4: only 1 or 2 cards are supported";
         return false;
@@ -427,12 +445,79 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
         }
     }
 
+    std::vector<std::string> lora_merged_names;
+    if (lora_adapters != nullptr && !lora_adapters->empty()) {
+        timespec lora_ts0{};
+        clock_gettime(CLOCK_MONOTONIC, &lora_ts0);
+        fnfl_lora_set loras;
+        if (!loras.open(*lora_adapters, "gemma4", err)) {
+            return false;
+        }
+        for (const std::string & tname : loras.target_names()) {
+            if (tf.tmap.find(tname) == tf.tmap.end()) {
+                err = "gemma4: LoRA adapter targets missing tensor '" + tname + "'";
+                return false;
+            }
+        }
+        int32_t n_promoted = 0;
+        size_t  n_merged   = 0;
+        for (auto & kv : tf.tmap) {
+            tensor_loc & tl = kv.second;
+            if (!loras.has_target(kv.first)) {
+                continue;
+            }
+            const std::string src_type = tl.info.type_name;
+            std::string       dst_type = src_type;
+            if (fnfl_lora_set::dst_format_requires_imatrix(dst_type)) {
+                dst_type = "Q8_0";
+                ++n_promoted;
+            }
+            auto buf = std::make_unique<std::vector<uint8_t>>();
+            if (!loras.merge_tensor(kv.first, tl.base, src_type, dst_type, tl.info.ne[0], tl.info.ne[1],
+                                    std::max<int64_t>(1, tl.info.ne[2]), *buf, err)) {
+                return false;
+            }
+            tl.base       = buf->data();
+            tl.info.bytes = buf->size();
+            if (dst_type != src_type) {
+                tl.fmt              = qfmt::q8_0;
+                tl.info.type_name   = dst_type;
+                tl.info.block_elems = 32;
+                tl.info.block_bytes = 34;
+            }
+            tf.lora_owned.push_back(std::move(buf));
+            lora_merged_names.push_back(kv.first);
+            ++n_merged;
+        }
+        if (!loras.verify_all_consumed(err)) {
+            return false;
+        }
+        timespec lora_ts1{};
+        clock_gettime(CLOCK_MONOTONIC, &lora_ts1);
+        const double sec = (lora_ts1.tv_sec - lora_ts0.tv_sec) + (lora_ts1.tv_nsec - lora_ts0.tv_nsec) * 1e-9;
+        std::fprintf(stderr, "FNFL gemma4: LoRA merged %zu tensor(s) in %.2f s%s (%s)\n", n_merged, sec,
+                     n_promoted > 0 ? " (promoted imatrix-required tensors to Q8_0)" : "", loras.summary().c_str());
+        std::fflush(stderr);
+    }
+
     const tensor_loc * t_embd = tf.get("token_embd.weight");
     const tensor_loc * t_out  = tf.get("output.weight");
     const tensor_loc * t_on   = tf.get("output_norm.weight");
     const tensor_loc * t_rf   = tf.get("rope_freqs.weight");
     if (t_embd == nullptr || t_on == nullptr) {
         err = "gemma4: missing token_embd.weight or output_norm.weight";
+        return false;
+    }
+    if (!supported_fmt(t_embd->fmt)) {
+        err = "gemma4: unsupported type '" + t_embd->info.type_name + "' of token_embd.weight";
+        return false;
+    }
+    if (t_on->fmt != qfmt::f32 || t_on->info.ne[0] != hp.n_embd) {
+        err = "gemma4: output_norm.weight is not F32 [" + std::to_string(hp.n_embd) + "]";
+        return false;
+    }
+    if (t_rf != nullptr && (t_rf->fmt != qfmt::f32 || t_rf->info.ne[0] * 2 != hp.n_rot_full)) {
+        err = "gemma4: rope_freqs.weight is not F32 [n_rot / 2]";
         return false;
     }
     if (t_out != nullptr && t_out->fmt != t_embd->fmt) {
@@ -570,6 +655,8 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
             err = "gemma4: token_embd width differs from embedding_length";
             return false;
         }
+        t_on->used = true;
+        if (t_rf != nullptr) t_rf->used = true;
         const size_t o_onorm = sb.add_raw(t_on->base, static_cast<size_t>(D) * 4);
         const size_t o_rf    = t_rf != nullptr ? sb.add_raw(t_rf->base, static_cast<size_t>(t_rf->info.ne[0]) * 4) : 0;
         if (t_rf != nullptr && t_rf->info.ne[0] * 2 != hp.n_rot_full) {
@@ -614,6 +701,7 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
                 err = "gemma4: " + n + " is not F32 [" + std::to_string(len) + "]";
                 return false;
             }
+            t->used = true;
             off = sb.add_raw(t->base, static_cast<size_t>(len) * 4);
             return true;
         };
@@ -642,11 +730,16 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
                 return false;
             }
             const tensor_loc * t_v = tf.get(p + "attn_v.weight");
+            if (t_v != nullptr && !supported_fmt(t_v->fmt)) {
+                err = "gemma4: unsupported type '" + t_v->info.type_name + "' of " + p + "attn_v.weight";
+                return false;
+            }
             lw.has_v               = t_v != nullptr;
             const int32_t qr = lw.n_q * hd, kr = lw.n_kv * hd;
             if (t_q->info.ne[1] != static_cast<int64_t>(hp.n_head) * hd ||
                 t_k->info.ne[1] != static_cast<int64_t>(hp.n_head_kv[il]) * hd ||
-                (t_v != nullptr && t_v->info.ne[1] != t_k->info.ne[1]) || t_q->info.ne[0] != D ||
+                (t_v != nullptr && (t_v->info.ne[1] != t_k->info.ne[1] || t_v->info.ne[0] != D)) ||
+                t_q->info.ne[0] != D ||
                 t_o->info.ne[0] != static_cast<int64_t>(hp.n_head) * hd || t_o->info.ne[1] != D) {
                 err = "gemma4: layer " + std::to_string(il) + ": attention shapes do not match the header";
                 return false;
@@ -692,6 +785,7 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
 
             const tensor_loc * t_os = tf.get(p + "layer_output_scale.weight");
             if (t_os != nullptr) {
+                t_os->used        = true;
                 o.out_scale       = sb.add_raw(t_os->base, 4);
                 o.has_out_scale   = true;
             }
@@ -809,6 +903,10 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
             aw.lm_head   = rows_of(*t_ae, cc.vocab_off, cc.vocab_n, sb, o_ahead);
             const tensor_loc * t_arf = af.get("rope_freqs.weight");
             if (t_arf != nullptr) {
+                if (t_arf->fmt != qfmt::f32 || t_arf->info.ne[0] * 2 != ahp.n_rot_full) {
+                    err = "gemma4: assistant rope_freqs.weight is not F32 [n_rot_full / 2]";
+                    return false;
+                }
                 o_arf   = sb.add_raw(t_arf->base, static_cast<size_t>(t_arf->info.ne[0]) * 4);
                 has_arf = true;
             }
@@ -855,6 +953,15 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
             }
         }
 
+        if (c == 0 && !lora_merged_names.empty()) {
+            for (const std::string & tname : lora_merged_names) {
+                if (!tf.tmap[tname].used) {
+                    err = "gemma4: LoRA target '" + tname + "' exists in GGUF but is not loaded by this engine";
+                    return false;
+                }
+            }
+        }
+
         // upload
         cc.weight_bytes = align256(sb.cursor);
         if (!cuda_ok(cudaMalloc(&cc.weight_slab, cc.weight_bytes), "cudaMalloc weights", err)) {
@@ -870,6 +977,11 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
             err = "gemma4: BLAS handle init failed";
             return false;
         }
+#ifdef FNFL_PASCAL
+        (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_DEFAULT_MATH);
+#else
+        (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_TENSOR_OP_MATH);
+#endif
         const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
         for (const auto & op : sb.ops) {
             if (!cuda_ok(cudaMemcpyAsync(cc.weight_slab + op.dst, op.src, op.bytes, cudaMemcpyHostToDevice, st),
@@ -1010,6 +1122,12 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
         }
         const int32_t top_k     = std::max(hp.n_expert_used, 1);
         const bool    has_moe   = hp.n_expert > 0;
+        if (has_moe) {
+            qkv_ld  = std::max(qkv_ld, D);
+            nff_max = std::max(nff_max, hp.n_ff_exp);
+            wf16    = std::max(wf16, 2 * static_cast<size_t>(hp.n_ff_exp) * D);
+            k_max   = std::max(k_max, hp.n_ff_exp);
+        }
         cc.max_tiles            = has_moe ? static_cast<int32_t>(mr) * top_k / k_moe_tb + cc.exp_n + 1 : 0;
         const size_t  q8_d      = q8a_row_bytes(D);
         const int32_t n_split   = k_attn_splits_glob;
@@ -1033,14 +1151,25 @@ bool load_weights(const std::string & model_path, const std::string & draft_path
             return false;
         }
         if (has_moe) {
+            cudaEvent_t ev = nullptr;
             if (!alloc(cc.rlogits, mr * hp.n_expert, "rlogits") || !alloc(cc.sel_e, mr * top_k, "sel_e") ||
                 !alloc(cc.sel_w, mr * top_k, "sel_w") ||
                 !alloc(cc.tiles, static_cast<size_t>(cc.max_tiles) * (2 + 2 * k_moe_tb), "tiles") ||
                 !alloc(cc.tiles_n, 1, "tiles_n") ||
+                !alloc(cc.moe_exp_cnt, static_cast<size_t>(cc.exp_n + 1), "moe_exp_cnt") ||
+                !alloc(cc.moe_exp_off, static_cast<size_t>(cc.exp_n), "moe_exp_off") ||
+                !alloc(cc.moe_grp_tok, mr * top_k, "moe_grp_tok") ||
+                !alloc(cc.moe_grp_slot, mr * top_k, "moe_grp_slot") ||
                 !alloc(cc.moe_hq, static_cast<size_t>(cc.max_tiles) * k_moe_tb * q8a_row_bytes(hp.n_ff_exp), "moe_hq") ||
-                !alloc(cc.moe_y, mr * top_k * D, "moe_y")) {
+                !alloc(cc.moe_y, mr * top_k * D, "moe_y") ||
+                !cuda_ok(cudaMallocHost(&cc.h_moe_cnt, static_cast<size_t>(cc.exp_n + 1) * sizeof(int32_t)), "h_moe_cnt",
+                         err) ||
+                !cuda_ok(cudaMallocHost(&cc.h_moe_off, static_cast<size_t>(cc.exp_n) * sizeof(int32_t)), "h_moe_off",
+                         err) ||
+                !cuda_ok(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "ev_route", err)) {
                 return false;
             }
+            cc.ev_route = ev;
         }
         if (ahp.present) {
             int32_t aq = 0, aff = 0;

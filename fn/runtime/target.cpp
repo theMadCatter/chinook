@@ -3,12 +3,15 @@
 #include "fn/kernels/act/act.h"
 #include "fn/kernels/dense/dense.h"
 #include "fn/kernels/draft/draft.h"
+#include "fn/kernels/experts/experts.h"
 #include "fn/kernels/gdn/gdn.h"
 #include "fn/kernels/hc/hc.h"
 #include "fn/kernels/head/head.h"
+#include "fn/kernels/qsa/qsa.h"
 #include "fn/kernels/round/version.h"
 #include "fn/model/kv_tier.h"
 #include "fn/model/layer.h"
+#include "fn/runtime/graph_launch.h"
 #include "fn/runtime/nvtx.h"
 #include "fn/xchg/slow.h"
 #include "fn/xchg/xchg.h"
@@ -16,6 +19,7 @@
 #include <cuda.h>
 #include <cuda_runtime.h>
 #include <immintrin.h>
+#include <strings.h>
 #include <sys/prctl.h>
 #include <time.h>
 
@@ -23,6 +27,7 @@
 #include <cmath>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -38,6 +43,44 @@ using clock_t_ = std::chrono::steady_clock;
 bool fail(std::string & err, const std::string & what) {
     err = what;
     return false;
+}
+
+std::string format_error_word(int32_t idx, uint32_t word) {
+    char hex[24];
+    std::snprintf(hex, sizeof(hex), "0x%x", word);
+    std::string out = std::to_string(word) + " (" + hex;
+    if (idx == 0) {
+        std::string names;
+        uint32_t known = 0u;
+        for (const fn::xchg::error_bit & b : fn::xchg::card_error_bits) {
+            if ((word & b.value) != 0u) {
+                if (!names.empty()) {
+                    names += ", ";
+                }
+                names += b.name;
+                known |= b.value;
+            }
+        }
+        if ((word & ~known) != 0u) {
+            char unk[24];
+            std::snprintf(unk, sizeof(unk), "unknown 0x%x", word & ~known);
+            if (!names.empty()) {
+                names += ", ";
+            }
+            names += unk;
+        }
+        if (!names.empty()) {
+            out += ": " + names;
+        }
+    } else {
+        static constexpr const char * k_src[4] = {"exchange", "attend", "select", "experts"};
+        if (idx >= 1 && idx < 4) {
+            out += ": ";
+            out += k_src[idx];
+        }
+    }
+    out += ")";
+    return out;
 }
 
 bool cuda_ok(cudaError_t e, const char * what, std::string & err) {
@@ -216,11 +259,27 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
         }
         o_.pass.n_records = nt;
     }
-    if (!read_ple_params(o.model_path, ple_, err)) {
+    if (!o.ple_gguf.empty() && !m.ple_source_path.empty() && o.ple_gguf != m.ple_source_path) {
+        return fail(err, "PLE table path mismatch between model load ('" + m.ple_source_path +
+                             "') and target options ('" + o.ple_gguf + "')");
+    }
+    const std::string & ple_src = !o.ple_gguf.empty() ? o.ple_gguf : m.ple_source_path;
+    if (!read_ple_params(o.model_path, ple_, err, ple_src)) {
         return false;
     }
     if (m.ple_table == nullptr) {
         return fail(err, "the PLE table is not mapped");
+    }
+    const uint64_t expected_ple_bytes = uint64_t(ple_.table_rows) * uint64_t(ple_.row_bytes);
+    if (m.ple_bytes != expected_ple_bytes) {
+        return fail(err, "PLE table size mismatch: mapped " + std::to_string(m.ple_bytes) +
+                             " bytes, expected " + std::to_string(expected_ple_bytes) + " bytes");
+    }
+    const int32_t t_ple = model::model::find("per_layer_token_embd.weight");
+    if (t_ple >= 0 && m.ple_owned.data() == nullptr &&
+        strcasecmp(fn::quant::info(ple_.wfmt).name, m.tp(t_ple).format) != 0) {
+        return fail(err, std::string("PLE table format mismatch: mapped ") + m.tp(t_ple).format +
+                             ", read_ple_params resolved " + fn::quant::info(ple_.wfmt).name);
     }
     if (!check_draft_options(o.draft, err) || !model::pack_dense_all(m, err)) {
         return false;
@@ -296,9 +355,8 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
                 return false;
             }
             carry_save_[c] = static_cast<float *>(cs);
-            // SP1: T > 0 on the top-k path draws the draft's proposals with SM1's pick (draft_card::sampled)
-            dc_[c].sampled =
-                o_.sample && o_.sampling.temp > 0.0f && fn::samp::path_of(o_.sampling) == fn::samp::path::topk;
+            // SP1: top-k path (T > 0, or T <= 0 with penalties) draws the draft's proposals with SM1's pick
+            dc_[c].sampled = o_.sample && fn::samp::path_of(o_.sampling) == fn::samp::path::topk;
         }
     }
     // ME12: one device's target HC is the paired cooperative launch (hc::pair, head_pair): its support and every
@@ -343,8 +401,18 @@ bool target::init(model::model & m, const target_options & o, std::string & err)
         dc_[c].sparse = sparse_built_;
     }
     eager_ = o.eager;
+    sym_.set_enabled(o.symbolic_draft);
+    if (o.symbolic_tok.valid()) {
+        sym_.set_tokenizer(o.symbolic_tok);
+    }
     if (tier_ != nullptr) {
         tier_->set_graph(!eager_);
+    }
+    if (fn::qsa::dump_enabled()) {
+        const int32_t dump_card = (fn::qsa::dump_target_layer() / fn::full_attn_interval) % 2;
+        if (dump_card >= 0 && dump_card < 2 && (!m_->single || dump_card == 0)) {
+            fn::qsa::dump_init(m_->device[dump_card]);
+        }
     }
     if (!o.eager && !o.defer_capture && !capture(err)) {
         return false;
@@ -375,9 +443,8 @@ bool target::capture(std::string & err) {
         return false;
     }
     if (o.both_paths && !stage_front()) {
-        if (!o_.sample || o_.sampling.transform() || sp_path(o_.sampling) == fn::samp::path::full) {
-            return fail(err, "both decision variants need the sampler on its greedy or top-k path, with no penalties "
-                             "or bias (SV1)");
+        if (!o_.sample || !o_.sampling.bias.empty() || sp_path(o_.sampling) == fn::samp::path::full) {
+            return fail(err, "both decision variants need the sampler on its greedy or top-k path, with no logit bias (SV1)");
         }
         // the other variant's graphs differ only in the decision's stages and the draft's pick (samp.h stages_of)
         const fn::samp::options keep = o_.sampling;
@@ -387,6 +454,10 @@ bool target::capture(std::string & err) {
             other.top_k = keep.top_k > 0 ? keep.top_k : fn::samp::options().top_k;
         } else {
             other.temp = 0.0f;
+            other.penalty_last_n = 0;
+            other.penalty_repeat = 1.0f;
+            other.penalty_freq = 0.0f;
+            other.penalty_present = 0.0f;
         }
         size_t vf0[2] = {0, 0}, vf1[2] = {0, 0};
         for (int32_t c = 0; c < nd; ++c) {
@@ -613,6 +684,8 @@ bool target::restore_ready(const ready_state & s, std::string & err) {
             return fail(err, "restore_ready: the saved state does not match the regions");
         }
     }
+    lookup_.reset();
+    sym_.reset();
     l_ = s.l;
     l_.cur = 0;
     l_.gdn = 0;
@@ -672,11 +745,40 @@ bool target::capture_target(int32_t v, int32_t b, int32_t c, std::string & err) 
     if (!cuda_ok(cudaGraphInstantiate(&x, g, 0), "instantiate", err) ||
         !cuda_ok(cudaGraphUpload(x, s), "graph upload", err) ||
         !cuda_ok(cudaStreamSynchronize(s), "graph upload", err)) {
+        if (x != nullptr) {
+            (void) cudaGraphExecDestroy(x);
+        }
         return false;
     }
     exec_[v][b][c] = x;
     ++captures_;
     return o_.graph_nodes.empty() || write_nodes(v, b, c, err);
+}
+
+int32_t target::verify_max_rows() const {
+    const bool wide = dflash2_on() || symbolic_draft_on();
+#if (defined(FNFL_HIP) || defined(FNFL_SMEM_64K)) && defined(FNFL_MODEL_FN)
+    // 64 KiB shared-memory targets (RDNA2-4 LDS / Turing sm_75) verified on B = 1..3 (spec_d 1..2) for Flash-Next.
+    (void) wide;
+    return 3;
+#else
+#ifdef FNFL_PASCAL
+    int32_t cap = std::min(wide ? 6 : fn::xchg::joint_max_rows, fn::experts::max_rows);
+#else
+    int32_t cap = std::min(wide ? max_b : fn::xchg::joint_max_rows, fn::experts::max_rows);
+#endif
+    if (cap > fn::xchg::joint_max_rows) {
+        for (int32_t l = 0; l < fn::n_layer; ++l) {
+            const model::layer_weights & lw = p_[0].w[l];
+            if (lw.ex_gu_fmt >= 0 && lw.sh_gate.fmt >= 0 && lw.sh_up.fmt >= 0) {
+                cap = std::min(cap, fn::experts::gate_up_max_rows(static_cast<fn::experts::fmt>(lw.ex_gu_fmt),
+                                                                  static_cast<fn::dense::fmt>(lw.sh_gate.fmt),
+                                                                  static_cast<fn::dense::fmt>(lw.sh_up.fmt)));
+            }
+        }
+    }
+    return cap;
+#endif
 }
 
 bool target::set_expert_map(int32_t map, std::string & err) {
@@ -701,11 +803,7 @@ bool target::set_expert_map(int32_t map, std::string & err) {
             continue; // not captured
         }
         o_.sampling = var_opts_[v];
-#if (defined(FNFL_HIP) || defined(FNFL_SMEM_64K)) && defined(FNFL_MODEL_FN)
-        const int32_t cap_b = 3;
-#else
-        const int32_t cap_b = dflash2_on() ? max_b : fn::xchg::joint_max_rows;
-#endif
+        const int32_t cap_b = verify_max_rows();
         for (int32_t b = 4; b <= cap_b && ok; ++b) {
             for (int32_t c = 0; c < 2 && ok; ++c) {
                 ok = cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) &&
@@ -727,12 +825,7 @@ bool target::set_expert_map(int32_t map, std::string & err) {
 }
 
 bool target::capture_variant(int32_t v, std::string & err) {
-#if (defined(FNFL_HIP) || defined(FNFL_SMEM_64K)) && defined(FNFL_MODEL_FN)
-    // 64 KiB shared-memory targets (RDNA2-4 LDS / Turing sm_75) verified on B = 1..3 (spec_d 1..2) for Flash-Next.
-    const int32_t cap_b = 3;
-#else
-    const int32_t cap_b = dflash2_on() ? max_b : fn::xchg::joint_max_rows;
-#endif
+    const int32_t cap_b = verify_max_rows();
     for (int32_t b = 1; b <= cap_b; ++b) {
         for (int32_t c = 0; c < 2; ++c) {
             if (!capture_target(v, b, c, err)) {
@@ -751,8 +844,8 @@ bool target::capture_variant(int32_t v, std::string & err) {
 
 void target::set_pick(int32_t v) {
     for (int32_t c = 0; c < 2 && o_.draft.on; ++c) {
-        // SP1: T > 0 on the top-k path draws the draft's proposals with SM1's pick (draft_card::sampled)
-        dc_[c].sampled = v == 1 && o_.sample && o_.sampling.temp > 0.0f;
+        // SP1: top-k path (T > 0, or T <= 0 with penalties) draws the draft's proposals with SM1's pick (draft_card::sampled)
+        dc_[c].sampled = v == 1 && o_.sample;
     }
 }
 
@@ -764,9 +857,8 @@ bool target::set_sampling(const fn::samp::options & o, std::string & err) {
     if (!o.check(cells, err)) {
         return false;
     }
-    if (o.transform()) {
-        return fail(err,
-                    "sampling: penalties and logit bias are not served (SV1: their decision stages are not captured)");
+    if (!o.bias.empty()) {
+        return fail(err, "sampling: logit bias is not served (SV1)");
     }
     if (o_.draft.on && o.temp > 0.0f && sp_path(o) != fn::samp::path::topk) {
         return fail(err, "speculation at T > 0 off the sampler's top-k path (top-k 0, or above 256) is refused: the "
@@ -812,6 +904,8 @@ bool target::keep_processed(std::string & err) {
     if (l_.n < 0 || l_.n > static_cast<int64_t>(l_.tok.size())) {
         return fail(err, "keep_processed: N beyond the ledger");
     }
+    lookup_.reset();
+    sym_.reset();
     l_.tok.resize(static_cast<size_t>(l_.n));
     l_.u = 0;
     l_.pending = -1;
@@ -857,6 +951,9 @@ bool target::capture_draft(int32_t card, int32_t kind, int32_t rows, std::string
     if (!cuda_ok(cudaGraphInstantiate(&x, g, 0), "instantiate", err) ||
         !cuda_ok(cudaGraphUpload(x, s), "graph upload", err) ||
         !cuda_ok(cudaStreamSynchronize(s), "graph upload", err)) {
+        if (x != nullptr) {
+            (void) cudaGraphExecDestroy(x);
+        }
         return false;
     }
     dexec_[mode][v][k][rows][card] = x;
@@ -1041,9 +1138,14 @@ bool target::restored(int64_t n, const std::vector<int32_t> & tokens, int32_t gd
 
 bool target::clear_slot(bool zero_state, std::string & err) {
     const model::slot_scope bind(*m_, o_.slot); // MU1: this slot's classes
-    const char * classes[] = {"target KV (K0)",          "target index keys and summaries",
-                              "target index keys (ME6)", "GDN state",
-                              "convolution histories",   "draft KV (F16)",
+    const char * classes[] = {"target KV (K0)",
+                              "target index keys and summaries",
+                              "target index keys (ME6)",
+                              "target index coarse (QSA_CERT)",
+                              "GDN state",
+                              "convolution histories",
+                              "draft KV (F16)",
+                              "draft index coarse (QSA_CERT)",
                               "draft round (DR1)"};
     for (int32_t c = 0; c < 2; ++c) {
         if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
@@ -1057,8 +1159,11 @@ bool target::clear_slot(bool zero_state, std::string & err) {
                 continue;
             }
             const model::reserved_class * rc = m_->state_class(cls);
-            if (rc == nullptr && std::strcmp(cls, "target index keys (ME6)") == 0) {
-                continue; // ME6: the keys' host class exists with the host-backed tier only
+            if (rc == nullptr &&
+                (std::strcmp(cls, "target index keys (ME6)") == 0 ||
+                 std::strcmp(cls, "target index coarse (QSA_CERT)") == 0 ||
+                 std::strcmp(cls, "draft index coarse (QSA_CERT)") == 0)) {
+                continue; // optional classes (host-backed tier / QSA cert)
             }
             if (rc == nullptr && !m_->win.head &&
                 (std::strcmp(cls, "draft KV (F16)") == 0 || std::strcmp(cls, "draft round (DR1)") == 0)) {
@@ -1110,12 +1215,16 @@ bool target::clear_slot(bool zero_state, std::string & err) {
         }
     }
     invalid_ = false;
+    lookup_.reset();
+    sym_.reset();
     return v_.reset(l_, err); // the ledger emptied and cur 0 on both cards
 }
 
 void target::set_prompt(const std::vector<int32_t> & tokens) {
     const uint32_t cur = l_.cur; // the cards' committed slot and GDN selector stay
     const uint32_t gdn = l_.gdn;
+    lookup_.reset();
+    sym_.reset();
     l_ = ledger();
     l_.cur = cur;
     l_.gdn = gdn;
@@ -1355,7 +1464,7 @@ bool target::round_stage(int32_t kind, int32_t rows, bool upload_e, bool timed, 
     const int64_t n_before = l_.n;
     const int32_t  cells    = this->cells();
     upload_e = upload_e && m_->win.ple();  // TTTS1: the PLE rows are the front's (a back stage gathers none)
-    if (rows < 1 || rows > max_b || n_before + rows > cells) {
+    if (rows < 1 || rows > std::min(max_b, fn::experts::max_rows) || n_before + rows > cells) {
         return fail(err, "round refused before launch: B " + std::to_string(rows) + " at N " +
                              std::to_string(n_before) + " beyond " + std::to_string(cells) + " cells (FC-RD1)");
     }
@@ -1508,7 +1617,7 @@ bool target::round_collect(int32_t kind, int32_t rows, bool upload_e, bool timed
                     return false;
                 }
                 return fail(err, "round " + std::to_string(rd) + ": card " + std::to_string(c) + " error word " +
-                                     std::to_string(i) + " = " + std::to_string(r.err[c][i]) +
+                                     std::to_string(i) + " = " + format_error_word(i, r.err[c][i]) +
                                      " (recovered: both cards at the pre-step slot)");
             }
         }
@@ -1534,6 +1643,11 @@ bool target::round_collect(int32_t kind, int32_t rows, bool upload_e, bool timed
         if (r.argmax[0][t] != r.argmax[1][t]) {
             return fail(err, "round " + std::to_string(rd) + ": the cards' greedy tokens differ");
         }
+    }
+    if (fn::qsa::dump_enabled()) {
+        const int32_t dump_card = (fn::qsa::dump_target_layer() / fn::full_attn_interval) % 2;
+        void * dump_st = (dump_card >= 0 && dump_card < 2) ? st_[dump_card] : nullptr;
+        fn::qsa::maybe_flush_dump(dump_st);
     }
     return true;
 }
@@ -1587,21 +1701,17 @@ bool target::round_launch(int32_t rows, bool timed, staged_round & sr, std::stri
         // starts when its own graph reaches it, not after the other card's cudaGraphLaunch call returns
         std::atomic_thread_fence(std::memory_order_release);
         reinterpret_cast<volatile uint64_t *>(flag_)[0] = rd;
-        for (int32_t c = 0; c < 2; ++c) {
-            cudaStream_t s = static_cast<cudaStream_t>(st_[c]);
-            const bool launch = !(m_->single && c == 1); // ME3: one device's graph holds both cards' passes
-            if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-                (timed && !cuda_ok(cudaEventRecord(static_cast<cudaEvent_t>(ev_[c][2]), s), "event", err)) ||
-                (launch && !cuda_ok(cudaGraphLaunch(static_cast<cudaGraphExec_t>(exec_[var_][rows][c]), s),
-                                    "graph launch", err)) ||
-                (timed && !cuda_ok(cudaEventRecord(static_cast<cudaEvent_t>(ev_[c][3]), s), "event", err))) {
-                if (svc != nullptr) {
-                    svc->pass_abandon(err); // ME3: the posted jobs end failed
-                }
-                return false;
+        void * const lexec[2] = {exec_[var_][rows][0], m_->single ? nullptr : exec_[var_][rows][1]};
+        void * const ev2[2]   = {timed ? ev_[0][2] : nullptr, timed ? ev_[1][2] : nullptr};
+        void * const ev3[2]   = {timed ? ev_[0][3] : nullptr, timed ? ev_[1][3] : nullptr};
+        bool         ok_card[2] = {false, false};
+        if (!launch_graph_pair(2, m_->device, lexec, st_, ev2, ev3, "graph launch", ok_card, err)) {
+            if (svc != nullptr) {
+                svc->pass_abandon(err); // ME3: the posted jobs end failed
             }
-            sub_.target_graphs += launch ? 1 : 0;
+            return false;
         }
+        sub_.target_graphs += (ok_card[0] ? 1 : 0) + (!m_->single && ok_card[1] ? 1 : 0);
     }
     sr.t3 = clock_t_::now();
     next_round_ = rd + 1;
@@ -1656,7 +1766,7 @@ bool target::verify(int32_t d, const int32_t * prop, int32_t budget, round_resul
         return fail(err, "verify round: needs the sampler's verdict (T = 0 runs its greedy path)");
     }
     if (l_.u != 1 || l_.pending < 0 || d < 1 || d > fn::samp::max_drafts || prop == nullptr) {
-        return fail(err, "verify round: no pending token, or d outside 1 .. 4");
+        return fail(err, "verify round: no pending token, or d outside 1 .. " + std::to_string(fn::samp::max_drafts));
     }
     if (d + 1 > budget) {
         return fail(err, "verify round refused before launch: B " + std::to_string(d + 1) + " beyond the budget " +
@@ -1871,7 +1981,7 @@ bool target::front_wait(front_round & fr, round_result & r, std::string & err) {
                 front_abandon(fr);
                 r.recovered = clear_errors(e) && v_.restore(l_, e) && check_ledger(e);
                 return fail(err, "front round " + std::to_string(fr.sr.rd) + ": card " + std::to_string(c) +
-                                     " error word " + std::to_string(i) + " = " + std::to_string(r.err[c][i]) +
+                                     " error word " + std::to_string(i) + " = " + format_error_word(i, r.err[c][i]) +
                                      (r.recovered ? " (recovered: nothing committed)" : " (not recovered: " + e + ")"));
             }
         }
@@ -2097,9 +2207,11 @@ bool target::restore_carry(std::string & err) {
 }
 
 bool target::cut(int32_t j, int64_t n_keep, std::string & err) {
+    lookup_.reset();
     if (!v_.cut(l_, j, n_keep, err) || !check_ledger(err)) {
         return false;
     }
+    sym_.on_truncate(l_.tok.size());
     if (draft_n_ > l_.n) {
         if (dflash2_on()) {
             if (!o_.dflash2->truncate_slot(o_.slot, l_.n, st_[0], err)) {
@@ -2283,6 +2395,7 @@ bool target::bootstrap(round_result & r, std::string & err, int32_t test_fail) {
                     return false;
                 }
                 return fail(err, "bootstrap: card " + std::to_string(c) + " error word " + std::to_string(i) +
+                                     " = " + format_error_word(i, r.err[c][i]) +
                                      " (recovered: the ledger and the retained row kept)");
             }
         }
@@ -2860,15 +2973,15 @@ bool target::draft_round(int32_t kind, int32_t rows, int64_t first, int32_t hsrc
         // TTTS7: the start condition before the launches (the slot was written at draft_stage)
         std::atomic_thread_fence(std::memory_order_release);
         reinterpret_cast<volatile uint64_t *>(flag_)[0] = rd;
-        for (int32_t c = 0; c < (m_->single ? 1 : 2); ++c) { // ME3: one device's graph holds both cards' phases
-            if (!cuda_ok(cudaSetDevice(m_->device[c]), "cudaSetDevice", err) ||
-                !cuda_ok(cudaGraphLaunch(static_cast<cudaGraphExec_t>(dexec_[dmode_][k == 0 ? var_ : 0][k][rows][c]),
-                                         static_cast<cudaStream_t>(st_[c])),
-                         "graph launch", err)) {
-                return false;
-            }
-            (step ? sub_.draft_graphs : sub_.catchup_graphs) += 1;
+        const int32_t dv = k == 0 ? var_ : 0;
+        void * const  dexec[2] = {dexec_[dmode_][dv][k][rows][0],
+                                  m_->single ? nullptr : dexec_[dmode_][dv][k][rows][1]};
+        bool          ok_card[2] = {false, false};
+        if (!launch_graph_pair(m_->single ? 1 : 2, m_->device, dexec, st_, nullptr, nullptr,
+                               "graph launch", ok_card, err)) {
+            return false;
         }
+        (step ? sub_.draft_graphs : sub_.catchup_graphs) += (ok_card[0] ? 1 : 0) + (!m_->single && ok_card[1] ? 1 : 0);
     }
     sr.t1 = clock_t_::now();
     next_round_ = rd + 1;
@@ -2964,7 +3077,7 @@ bool target::draft_collect(int32_t kind, int32_t rows, const staged_round & sr, 
                     return false;
                 }
                 return fail(err, "draft round " + std::to_string(rd) + ": card " + std::to_string(c) + " error word " +
-                                     std::to_string(i) + " = " + std::to_string(r.err[c][i]) + " (cleared)");
+                                     std::to_string(i) + " = " + format_error_word(i, r.err[c][i]) + " (cleared)");
             }
         }
     }

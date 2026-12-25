@@ -1,6 +1,15 @@
 // HIP (RDNA2 Wave32) and CUDA (Volta sm_70+) kernels for Qwen3.5 / Qwen3.8 dense-hybrid models.
 
 #include "fn/qwen35/qwen35_kernels.cuh"
+#include "fn/kernels/common/blas_prefill.cuh"
+#include "fn/kernels/common/fattn_prefill.cuh"
+#include "fn/kernels/common/iq4nl.cuh"
+#include "fn/kernels/common/load_2al.cuh"
+#include "fn/kernels/common/p2p_batch.cuh"
+
+#include "fn/kv/fwht.cuh"
+#include "fn/kv/kv_fwht_q4.cuh"
+#include "fn/kv/rope_scaling.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -8,6 +17,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 
 namespace fn::qwen35::kern {
 namespace {
@@ -61,11 +71,6 @@ __device__ __forceinline__ float softplus_f(float x) {
     return x > 20.0f ? x : log1pf(expf(x));
 }
 
-// IQ4_NL lookup table (signed int8 values)
-__device__ __constant__ int8_t c_iq4_nl[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-};
-
 // Q8_1 activation block: 36 bytes per 32 elements
 struct __align__(4) q8_1_blk {
     uint16_t d;       // FP16 scale
@@ -73,13 +78,6 @@ struct __align__(4) q8_1_blk {
     int8_t   qs[32];  // 32 int8 codes
 };
 static_assert(sizeof(q8_1_blk) == 36, "q8_1_blk size");
-
-__device__ __forceinline__ uint32_t pack4_i8(int8_t a, int8_t b, int8_t c, int8_t d) {
-    return (static_cast<uint32_t>(static_cast<uint8_t>(a))) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(b)) << 8) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(c)) << 16) |
-           (static_cast<uint32_t>(static_cast<uint8_t>(d)) << 24);
-}
 
 // Coherent P2P loads/stores (RDNA2/3/4 bypasses stale L1/L2)
 __device__ __forceinline__ uint32_t p2p_load_u32(const uint32_t * p) {
@@ -397,7 +395,7 @@ __device__ __forceinline__ float decode_elem(const uint8_t * row, qfmt f, int32_
             const int32_t i = col & 31;
             const uint8_t byte = b[2 + (i & 15)];
             const int32_t q = (i < 16) ? (byte & 0xF) : (byte >> 4);
-            return d * static_cast<float>(c_iq4_nl[q]);
+            return d * static_cast<float>(fn::iq4nl::val(q));
         }
         case qfmt::q4_k: {
             const uint8_t * b = row + (col >> 8) * 144;
@@ -468,7 +466,7 @@ __device__ __forceinline__ float decode_elem(const uint8_t * row, qfmt f, int32_
             const float   dl = d * static_cast<float>(ls - 32);
             const uint8_t byte = qs[16 * ib + (j & 15)];
             const int32_t q = (j < 16) ? (byte & 0xF) : (byte >> 4);
-            return dl * static_cast<float>(c_iq4_nl[q]);
+            return dl * static_cast<float>(fn::iq4nl::val(q));
         }
         default:
             return 0.0f;
@@ -487,7 +485,16 @@ __global__ void embed_lookup_kernel(const uint8_t * data, qfmt f, int32_t row_by
     out[static_cast<int64_t>(b) * D_card + i] = decode_elem(row, f, i);
 }
 
-// ---- P2P All-Gather & All-Reduce (2 GPUs, 1-block coherent ping-pong) ----
+// ---- P2P All-Gather & All-Reduce (2 GPUs, 4-slot coherent ping-pong) ----
+// send_buf holds 4 slots of slot_stride floats: 0 / 1 for multi-block prefill all-reduce (lanes 1..16),
+// 2 / 3 for flag-lane-0 exchanges (all-gather and 1-block all-reduce) so lanes never race on shared slots.
+
+__device__ __forceinline__ void p2p_wait_ge(const uint32_t * f, uint32_t target) {
+    while (static_cast<int32_t>(p2p_load_u32(f) - target) < 0) {}
+#ifndef FNFL_HIP
+    __threadfence_system();
+#endif
+}
 
 __global__ void p2p_allgather_embed_kernel(p2p_card p2p, int32_t card_idx, const float * local_half,
                                            float * full_out, int32_t B, int32_t D_card) {
@@ -501,16 +508,14 @@ __global__ void p2p_allgather_embed_kernel(p2p_card p2p, int32_t card_idx, const
         const uint32_t seq = *p2p.seq_dev + 1u;
         *p2p.seq_dev = seq;
         s_seq = seq;
-        if (seq >= 2u) {
-            while (p2p_load_u32(p2p.flag_rem + 1) < seq - 1u) {}
-        }
+        p2p_wait_ge(p2p.flag_rem + 1, seq - 1u);
     }
     __syncthreads();
     const uint32_t seq  = s_seq;
     const int32_t  slot = static_cast<int32_t>(seq & 1u);
     const size_t   slot_stride = static_cast<size_t>(p2p.slot_stride);
-    float * my_send   = p2p.send_buf + slot * slot_stride;
-    const float * peer_send = p2p.peer_buf + slot * slot_stride;
+    float * my_send   = p2p.send_buf + (2 + slot) * slot_stride; // flag lane 0: slots 2 / 3
+    const float * peer_send = p2p.peer_buf + (2 + slot) * slot_stride;
 
     const int32_t total4 = total >> 2;
     for (int32_t i = tid; i < total4; i += nthr) {
@@ -525,7 +530,7 @@ __global__ void p2p_allgather_embed_kernel(p2p_card p2p, int32_t card_idx, const
 
     if (tid == 0) {
         p2p_store_u32(p2p.flag_loc + 0, seq);
-        while (p2p_load_u32(p2p.flag_rem + 0) < seq) {}
+        p2p_wait_ge(p2p.flag_rem + 0, seq);
     }
     __syncthreads();
 
@@ -572,13 +577,11 @@ __global__ void p2p_allreduce_kernel(p2p_card p2p, const float * local_in, float
         const uint32_t seq = *sq_ptr + 1u;
         *sq_ptr = seq;
         s_seq = seq;
-        if (seq >= 2u) {
-            while (p2p_load_u32(fl_rem + 1) < seq - 1u) {}
-        }
+        p2p_wait_ge(fl_rem + 1, seq - 1u);
     }
     __syncthreads();
     const uint32_t seq  = s_seq;
-    const int32_t  slot = static_cast<int32_t>(seq & 1u);
+    const int32_t  slot = static_cast<int32_t>(seq & 1u) + (lane_idx == 0 ? 2 : 0); // lane 0: slots 2 / 3
     float *       my_send   = p2p.send_buf + static_cast<size_t>(slot) * slot_stride_elems;
     const float * peer_send = p2p.peer_buf + static_cast<size_t>(slot) * slot_stride_elems;
 
@@ -594,13 +597,31 @@ __global__ void p2p_allreduce_kernel(p2p_card p2p, const float * local_in, float
 
     if (tid == 0) {
         p2p_store_u32(fl_loc + 0, seq);
-        while (p2p_load_u32(fl_rem + 0) < seq) {}
+        p2p_wait_ge(fl_rem + 0, seq);
     }
     __syncthreads();
 
-    for (int32_t i = i0 + tid; i < i1; i += nthr) {
+    const float4 * peer4 = reinterpret_cast<const float4 *>(peer_send);
+    int32_t        i     = i0 + tid;
+    for (; i + 3 * nthr < i1; i += 4 * nthr) {
+        const float4 * ptrs[4] = { peer4 + i, peer4 + i + nthr, peer4 + i + 2 * nthr, peer4 + i + 3 * nthr };
+        float4         pv[4];
+        fn::p2p::load_f4_batch<4>(ptrs, pv);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int32_t idx = i + u * nthr;
+            const float4  lv  = reinterpret_cast<const float4 *>(local_in)[idx];
+            float4        sum = make_float4(lv.x + pv[u].x, lv.y + pv[u].y, lv.z + pv[u].z, lv.w + pv[u].w);
+            if (add_to_dst) {
+                const float4 dv = reinterpret_cast<const float4 *>(dst)[idx];
+                sum.x += dv.x; sum.y += dv.y; sum.z += dv.z; sum.w += dv.w;
+            }
+            reinterpret_cast<float4 *>(dst)[idx] = sum;
+        }
+    }
+    for (; i < i1; i += nthr) {
         const float4 lv = reinterpret_cast<const float4 *>(local_in)[i];
-        const float4 pv = p2p_load_f4(reinterpret_cast<const float4 *>(peer_send) + i);
+        const float4 pv = p2p_load_f4(peer4 + i);
         float4 sum = make_float4(lv.x + pv.x, lv.y + pv.y, lv.z + pv.z, lv.w + pv.w);
         if (add_to_dst) {
             const float4 dv = reinterpret_cast<const float4 *>(dst)[i];
@@ -777,12 +798,10 @@ __global__ void mtp_norm_concat_kernel(const float * embd, const float * h,
 // 16B uint4 header loads for Q4_K/Q5_K, and fused single-pass SwiGLU (shared xq across gate+up).
 
 __device__ __forceinline__ uint32_t iq4_nibbles_lo(uint32_t u) {
-    return pack4_i8(c_iq4_nl[u & 0xF], c_iq4_nl[(u >> 8) & 0xF],
-                    c_iq4_nl[(u >> 16) & 0xF], c_iq4_nl[(u >> 24) & 0xF]);
+    return fn::iq4nl::lut4_lo(u);
 }
 __device__ __forceinline__ uint32_t iq4_nibbles_hi(uint32_t u) {
-    return pack4_i8(c_iq4_nl[(u >> 4) & 0xF], c_iq4_nl[(u >> 12) & 0xF],
-                    c_iq4_nl[(u >> 20) & 0xF], c_iq4_nl[(u >> 28) & 0xF]);
+    return fn::iq4nl::lut4_hi(u);
 }
 
 __device__ __forceinline__ int32_t q6_signed4(uint32_t q) {
@@ -790,16 +809,8 @@ __device__ __forceinline__ int32_t q6_signed4(uint32_t q) {
     return static_cast<int32_t>((q & 0x1f1f1f1fu) | neg | (neg << 1) | (neg << 2));
 }
 
-// 2-byte aligned 64-bit load (single global_load_dwordx2 on RDNA2 HIP; 4x uint16_t on CUDA sm_70)
 __device__ __forceinline__ uint2 ld_u64_2aligned(const uint8_t * p) {
-#ifdef FNFL_HIP
-    return *reinterpret_cast<const uint2 *>(p);
-#else
-    const uint16_t * q = reinterpret_cast<const uint16_t *>(p);
-    const uint32_t lo = static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 16);
-    const uint32_t hi = static_cast<uint32_t>(q[2]) | (static_cast<uint32_t>(q[3]) << 16);
-    return make_uint2(lo, hi);
-#endif
+    return fn::ld2::u64(p);
 }
 
 __device__ __forceinline__ void decode_k4_scales_pair(uint32_t s_lo, uint32_t s_mid, uint32_t s_hi,
@@ -1315,15 +1326,7 @@ __device__ __forceinline__ float x_s(uint32_t ds) { return half_to_f32(static_ca
 // 4 IQ4_NL codes for the low nibbles of the 4 bytes of n, packed as int8 (== iq4_nibbles_lo bit for bit). HIP: two
 // v_perm_b32 table lookups + a byte select instead of 4 divergent constant-memory byte loads.
 __device__ __forceinline__ uint32_t iq4_lut4(uint32_t n) {
-#ifdef FNFL_HIP
-    const uint32_t sel = n & 0x07070707u;
-    const uint32_t lo  = __builtin_amdgcn_perm(0xF6EADDCFu, 0xBFAD9881u, sel); // c_iq4_nl[0..7]
-    const uint32_t hi  = __builtin_amdgcn_perm(0x71594535u, 0x26190D01u, sel); // c_iq4_nl[8..15]
-    const uint32_t m   = ((n & 0x08080808u) >> 3) * 0xFFu;
-    return (lo & ~m) | (hi & m);
-#else
-    return iq4_nibbles_lo(n);
-#endif
+    return fn::iq4nl::lut4_lo(n);
 }
 
 // Scheduling fence: keeps every load of a step issued ahead of its first use. Without it gfx1030's occupancy-first
@@ -1836,12 +1839,7 @@ __device__ __forceinline__ uint2 pack4_f16(float a, float b, float c, float d) {
 }
 
 __device__ __forceinline__ uint32_t ld_u32_2aligned(const uint8_t * p) {
-#ifdef FNFL_HIP
-    return *reinterpret_cast<const uint32_t *>(p);
-#else
-    const uint16_t * q = reinterpret_cast<const uint16_t *>(p);
-    return static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 16);
-#endif
+    return fn::ld2::u32(p);
 }
 
 template <qfmt F>
@@ -2133,13 +2131,16 @@ __global__ void swiglu_f32_kernel(const float * g, const float * u, float * out,
 
 // ---- Full GQA Attention (QK-Norm + Partial NeoX RoPE + FP16 KV Cache + Split-KV Decode + Prefill) ----
 
+// FMT: fn::kv::kv_format of the cache (kv_f16: the original FP16 path). RX: RoPE scaling on (rc read). With
+// FMT == kv_f16 and RX == false every added branch is compiled out and the kernel is the original one.
+template <int FMT, bool RX>
 __global__ void attn_qkv_prep_kernel(const float * q_full, const float * k_in, const float * v_in,
                                      const float * q_norm, const float * k_norm,
                                      float * q_out, float * gate_out,
                                      uint16_t * k_cache, uint16_t * v_cache,
                                      const int32_t * d_pos, int32_t host_pos, int32_t use_dev_pos,
                                      int32_t n_head, int32_t n_kv, int32_t head_dim,
-                                     int32_t n_rot, float freq_base, float eps) {
+                                     int32_t n_rot, float freq_base, float eps, fn::kv::rope_cfg rc) {
     // grid: (n_head + n_kv, B), block: 256 threads (1 thread per head_dim element; head_dim == 256)
     const int32_t h_idx = static_cast<int32_t>(blockIdx.x);
     const int32_t b     = static_cast<int32_t>(blockIdx.y);
@@ -2152,7 +2153,8 @@ __global__ void attn_qkv_prep_kernel(const float * q_full, const float * k_in, c
     __shared__ float s_vec[256];
     __shared__ float s_w[8];
 
-    auto rms_and_rope = [&](const float * src_vec, const float * nw, float * dst_f32, uint16_t * dst_f16) {
+    // is_q: with DCA the query stays un-RoPE'd and un-rotated (attention builds its three DCA rotations)
+    auto rms_and_rope = [&](const float * src_vec, const float * nw, float * dst_f32, uint16_t * dst_f16, bool is_q) {
         const float v = src_vec[d];
         s_vec[d] = v;
         float ss = warp_sum(v * v);
@@ -2170,18 +2172,45 @@ __global__ void attn_qkv_prep_kernel(const float * q_full, const float * k_in, c
         __syncthreads();
 
         float out_v = normed;
-        if (d < n_rot) {
-            // NeoX RoPE pairs: (pair, pair + half_rot) for pair = 0..half_rot-1
-            const int32_t pair = d < half_rot ? d : (d - half_rot);
-            const float freq   = powf(freq_base, -2.0f * static_cast<float>(pair) / static_cast<float>(n_rot));
-            const float ang    = static_cast<float>(pos) * freq;
-            const float cs = cosf(ang), sn = sinf(ang);
-            const float x0 = s_vec[pair];
-            const float x1 = s_vec[pair + half_rot];
-            out_v = (d < half_rot) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
+        bool  dca_q = false;
+        if constexpr (RX) dca_q = is_q && rc.mode == fn::kv::rope_dca;
+        if constexpr (!RX) {
+            if (d < n_rot) {
+                // NeoX RoPE pairs: (pair, pair + half_rot) for pair = 0..half_rot-1
+                const int32_t pair = d < half_rot ? d : (d - half_rot);
+                const float freq   = powf(freq_base, -2.0f * static_cast<float>(pair) / static_cast<float>(n_rot));
+                const float ang    = static_cast<float>(pos) * freq;
+                const float cs = cosf(ang), sn = sinf(ang);
+                const float x0 = s_vec[pair];
+                const float x1 = s_vec[pair + half_rot];
+                out_v = (d < half_rot) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
+            }
+        } else {
+            if (d < n_rot && !dca_q) {
+                // the same NeoX pairs, theta and position from fn/kv/rope_scaling.cuh (factor 1: bit-identical)
+                const int32_t pair  = d < half_rot ? d : (d - half_rot);
+                const int32_t r_pos = rc.mode == fn::kv::rope_dca ? fn::kv::dca_k_pos(rc, pos) : pos;
+                const float   freq  = fn::kv::rope_theta(rc, freq_base, pair, n_rot, pos);
+                const float   ms    = fn::kv::rope_mscale(rc);
+                const float   ang   = static_cast<float>(r_pos) * freq;
+                const float cs = cosf(ang) * ms, sn = sinf(ang) * ms;
+                const float x0 = s_vec[pair];
+                const float x1 = s_vec[pair + half_rot];
+                out_v = (d < half_rot) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
+            }
+        }
+        if constexpr (FMT != fn::kv::kv_f16) {
+            // rotate once here (s_vec reused as the transform's exchange buffer; every thread takes the same path)
+            if (!dca_q) out_v = fn::kv::fwht_block_rt(out_v, d, s_vec, head_dim);
         }
         if (dst_f32) dst_f32[d] = out_v;
-        if (dst_f16) dst_f16[d] = f32_to_half(out_v);
+        if (dst_f16) {
+            if constexpr (FMT == fn::kv::kv_f16) {
+                dst_f16[d] = f32_to_half(out_v);
+            } else {
+                fn::kv::kv_put_elem<FMT>(out_v, d, reinterpret_cast<uint8_t *>(dst_f16), head_dim);
+            }
+        }
     };
 
     if (h_idx < n_head) {
@@ -2190,15 +2219,26 @@ __global__ void attn_qkv_prep_kernel(const float * q_full, const float * k_in, c
         float * qo = q_out    + (static_cast<int64_t>(b) * n_head + h_idx) * head_dim;
         float * go = gate_out + (static_cast<int64_t>(b) * n_head + h_idx) * head_dim;
         go[d] = qh[head_dim + d];
-        rms_and_rope(qh, q_norm, qo, nullptr);
+        rms_and_rope(qh, q_norm, qo, nullptr, true);
     } else {
         const int32_t kh = h_idx - n_head;
         const float * kin = k_in + (static_cast<int64_t>(b) * n_kv + kh) * head_dim;
         const float * vin = v_in + (static_cast<int64_t>(b) * n_kv + kh) * head_dim;
-        uint16_t * kc = k_cache + (static_cast<int64_t>(pos) * n_kv + kh) * head_dim;
-        uint16_t * vc = v_cache + (static_cast<int64_t>(pos) * n_kv + kh) * head_dim;
-        vc[d] = f32_to_half(vin[d]);
-        rms_and_rope(kin, k_norm, nullptr, kc);
+        if constexpr (FMT == fn::kv::kv_f16) {
+            uint16_t * kc = k_cache + (static_cast<int64_t>(pos) * n_kv + kh) * head_dim;
+            uint16_t * vc = v_cache + (static_cast<int64_t>(pos) * n_kv + kh) * head_dim;
+            vc[d] = f32_to_half(vin[d]);
+            rms_and_rope(kin, k_norm, nullptr, kc, false);
+        } else {
+            const int64_t rb = fn::kv::kv_row_bytes(FMT, head_dim);
+            uint8_t * kc = reinterpret_cast<uint8_t *>(k_cache) + (static_cast<int64_t>(pos) * n_kv + kh) * rb;
+            uint8_t * vc = reinterpret_cast<uint8_t *>(v_cache) + (static_cast<int64_t>(pos) * n_kv + kh) * rb;
+            // V: rotate once and quantize (s_vec is free here: rms_and_rope has not started)
+            const float vr = fn::kv::fwht_block_rt(vin[d], d, s_vec, head_dim);
+            fn::kv::kv_put_elem<FMT>(vr, d, vc, head_dim);
+            __syncthreads(); // the transform's last s_vec reads finish before rms_and_rope writes it
+            rms_and_rope(kin, k_norm, nullptr, reinterpret_cast<uint16_t *>(kc), false);
+        }
     }
 }
 
@@ -2272,6 +2312,9 @@ __global__ void attn_decode_split_kernel(const float * q, const uint16_t * k_cac
 }
 
 // Split-KV FlashDecoding Phase 2: reduce across k_attn_splits + fused sigmoid(gate) multiply!
+// INV_FWHT: the partial outputs are FWHT-rotated (packed KV): the reduced vector gets one inverse transform before the
+// gate multiply. INV_FWHT == false is the original kernel.
+template <bool INV_FWHT>
 __global__ void attn_decode_reduce_kernel(const float * part, const float * gate, float * out,
                                           int32_t n_head, int32_t head_dim) {
     const int32_t h = static_cast<int32_t>(blockIdx.x);
@@ -2301,8 +2344,22 @@ __global__ void attn_decode_reduce_kernel(const float * part, const float * gate
         }
     }
     const int64_t off = (static_cast<int64_t>(b) * n_head + h) * head_dim + d;
-    const float   val = l_acc > 0.0f ? (o_acc / l_acc) : 0.0f;
+    float         val = l_acc > 0.0f ? (o_acc / l_acc) : 0.0f;
+    if constexpr (INV_FWHT) {
+        __shared__ float s_rot[512];
+        val = fn::kv::fwht_block_rt(val, d, s_rot, head_dim);
+    }
     out[off] = val * sigmoid_f(gate[off]);
+}
+
+// Split-KV FlashDecoding Phase 1 over packed FWHT-Q4 / FWHT-Q3 K/V rows (and FP16 rows for DCA): grid = (n_splits,
+// n_head, B), block = 256 (8 warps, each its own run of keys; fn::kv::decode_split_core). Same partial layout as
+// attn_decode_split_kernel, so attn_decode_reduce_kernel<FMT != kv_f16> finishes it.
+template <int FMT, int HD, bool DCA>
+__global__ void __launch_bounds__(256) attn_decode_split_fwht_q4_kernel(fn::kv::decode_args a) {
+    __shared__ fn::kv::decode_smem<HD> sm;
+    fn::kv::decode_split_core<FMT, HD, DCA>(a, sm, static_cast<int32_t>(blockIdx.x), static_cast<int32_t>(blockIdx.y),
+                                            static_cast<int32_t>(blockIdx.z));
 }
 
 // Prefill Causal FlashAttention (fallback for non-128/256 head_dim): grid = (n_head, T), block = head_dim
@@ -2360,7 +2417,10 @@ __global__ void attn_prefill_kernel(const float * q, const float * gate,
 // (8 warps x 2 queries/warp). Uses warp-level dot reductions (0 barriers inside K/V tile, 2 barriers per 32 KV tokens),
 // 4-token online softmax micro-tiles in F32, exact causal masking (k <= host_pos + t), and fused sigmoid(gate).
 // SMEM: 32 KiB for HEAD_DIM=256, 16 KiB for HEAD_DIM=128 (<= 48 KiB on Pascal sm_61, 2 CTAs/CU on RDNA2 gfx1030).
-template <int HEAD_DIM>
+// FMT (opt-in packed FWHT KV, fn::kv::kv_format): each lane dequantizes its slice of a packed K/V row into the same FP16
+// tile (q is FWHT-rotated, so the scores are unchanged), and each output row gets one in-register inverse FWHT before
+// the gate. FMT == kv_f16 is the original kernel.
+template <int HEAD_DIM, int FMT = fn::kv::kv_f16>
 __global__ void __launch_bounds__(256, 2)
 attn_prefill_gqa_kernel(const float * __restrict__ q, const float * __restrict__ gate,
                         const uint16_t * __restrict__ k_cache, const uint16_t * __restrict__ v_cache,
@@ -2453,7 +2513,18 @@ attn_prefill_gqa_kernel(const float * __restrict__ q, const float * __restrict__
             const int32_t c = warp + 8 * r;
             uint16_t * sk_row = s_k + c * HEAD_DIM;
             uint16_t * sv_row = s_v + c * HEAD_DIM;
-            if (c < tile_len) {
+            if (c < tile_len && FMT != fn::kv::kv_f16) {
+                constexpr int64_t rb = fn::kv::kv_row_bytes(FMT, HEAD_DIM);
+                const int64_t     ro = (static_cast<int64_t>(k_base + c) * n_kv + kh) * rb;
+                float kx[E], vx[E];
+                fn::kv::kv_load_lane<FMT, E, fn::kv::kv_group>(reinterpret_cast<const uint8_t *>(k_cache) + ro, lane, kx);
+                fn::kv::kv_load_lane<FMT, E, fn::kv::kv_group>(reinterpret_cast<const uint8_t *>(v_cache) + ro, lane, vx);
+#pragma unroll
+                for (int32_t e = 0; e < E; ++e) {
+                    sk_row[lane * E + e] = f32_to_half(kx[e]);
+                    sv_row[lane * E + e] = f32_to_half(vx[e]);
+                }
+            } else if (c < tile_len) {
                 const int64_t kv_row = (static_cast<int64_t>(k_base + c) * n_kv + kh) * HEAD_DIM;
                 if constexpr (E == 8) {
                     reinterpret_cast<uint4 *>(sk_row)[lane] = reinterpret_cast<const uint4 *>(k_cache + kv_row)[lane];
@@ -2605,8 +2676,15 @@ attn_prefill_gqa_kernel(const float * __restrict__ q, const float * __restrict__
         __syncthreads();
     }
 
-    auto store_out = [&](int32_t tok, int32_t head, const float (&or_v)[E], float li) {
-        const float inv_l = li > 0.0f ? (1.0f / li) : 0.0f;
+    auto store_out = [&](int32_t tok, int32_t head, float (&or_v)[E], float li) {
+        float inv_l = li > 0.0f ? (1.0f / li) : 0.0f;
+        if constexpr (FMT != fn::kv::kv_f16) {
+            // normalize, then the inverse FWHT (warp-uniform: valid0 / valid1 are per warp)
+#pragma unroll
+            for (int32_t e = 0; e < E; ++e) or_v[e] *= inv_l;
+            fn::kv::fwht_warp<E>(or_v, lane);
+            inv_l = 1.0f;
+        }
         const int64_t off = (static_cast<int64_t>(tok) * n_head + head) * HEAD_DIM + lane * E;
         const float * gp  = gate + off;
         float *       op  = out + off;
@@ -3511,30 +3589,103 @@ void qgemm_prefill(void * blas, const qmat & w, const float * x_f32, float * y_f
     const int64_t a_n4 = (static_cast<int64_t>(T) * w.cols) >> 2;
     f32_to_f16_vec4_kernel<<<static_cast<uint32_t>((a_n4 + 255) / 256), 256, 0, st>>>(x_f32, a_f16, a_n4);
 
-    // Row-major Y[T, M] = X[T, K] @ W[M, K]^T
-    // In column-major BLAS: Y^T[M, T] = W_cm[M, K] (W^T transposed -> opA=T, lda=K) @ X_cm[K, T] (opB=N, ldb=K)
-    const float alpha = 1.0f;
-    const float beta  = 0.0f;
-    (void)cublasGemmEx(static_cast<cublasHandle_t>(blas),
-                 CUBLAS_OP_T, CUBLAS_OP_N,
-                 w.rows, T, w.cols,
-                 &alpha,
-                 w_f16, CUDA_R_16F, w.cols,
-                 a_f16, CUDA_R_16F, w.cols,
-                 &beta,
-                 y_f32, CUDA_R_32F, w.rows,
-                 CUBLAS_COMPUTE_32F,
-#ifdef FNFL_HIP
-                 HIPBLAS_GEMM_DEFAULT
-#else
-                 CUBLAS_GEMM_DEFAULT
-#endif
-    );
+    fn::blas_prefill::gemm_f16_to_f32(static_cast<cublasHandle_t>(blas), w_f16, a_f16, w.rows, T, w.cols, y_f32,
+                                      w.rows, nullptr, st);
 }
 
 void swiglu_f32(const float * g, const float * u, float * out, int32_t n_elems, void * stream) {
     swiglu_f32_kernel<<<(n_elems + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(g, u, out, n_elems);
 }
+
+int32_t kv_row_bytes(kv_fmt fmt, int32_t head_dim) {
+    return fn::kv::kv_row_bytes(static_cast<int32_t>(fmt), head_dim);
+}
+
+size_t kv_layer_u16(kv_fmt fmt, int32_t n_ctx, int32_t n_kv, int32_t head_dim) {
+    return static_cast<size_t>(n_ctx) * static_cast<size_t>(n_kv) * static_cast<size_t>(kv_row_bytes(fmt, head_dim)) / 2;
+}
+
+namespace {
+
+template <int FMT>
+void launch_qkv_prep_fmt(bool rx, const dim3 & grid, int32_t head_dim, cudaStream_t st,
+                         const float * q_full, const float * k_in, const float * v_in,
+                         const float * q_norm, const float * k_norm, float * q_out, float * gate_out,
+                         uint16_t * k_cache, uint16_t * v_cache, const int32_t * d_pos, int32_t host_pos,
+                         int32_t use_dev, int32_t n_head, int32_t n_kv, int32_t n_rot, float base, float eps,
+                         const fn::kv::rope_cfg & rc) {
+    if (rx) {
+        attn_qkv_prep_kernel<FMT, true><<<grid, head_dim, 0, st>>>(
+            q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out, k_cache, v_cache,
+            d_pos, host_pos, use_dev, n_head, n_kv, head_dim, n_rot, base, eps, rc);
+    } else {
+        attn_qkv_prep_kernel<FMT, false><<<grid, head_dim, 0, st>>>(
+            q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out, k_cache, v_cache,
+            d_pos, host_pos, use_dev, n_head, n_kv, head_dim, n_rot, base, eps, rc);
+    }
+}
+
+constexpr int32_t fmt_id(kv_fmt f) {
+    return f == kv_fmt::fwht_q4 ? fn::kv::kv_q4 : (f == kv_fmt::fwht_q3 ? fn::kv::kv_q3 : fn::kv::kv_f16);
+}
+
+// Split-KV decode over packed (or, with DCA, FP16) rows + the reduce; rows [0, B) of q at positions pos0 + b
+template <int FMT, int HD>
+void launch_decode_x(const fn::kv::decode_args & a, bool dca, const float * gate, float * out, int32_t B,
+                     cudaStream_t st) {
+    const dim3 g1(static_cast<uint32_t>(k_attn_splits), static_cast<uint32_t>(a.n_head), static_cast<uint32_t>(B));
+    if (dca) {
+        attn_decode_split_fwht_q4_kernel<FMT, HD, true><<<g1, 256, 0, st>>>(a);
+    } else {
+        attn_decode_split_fwht_q4_kernel<FMT, HD, false><<<g1, 256, 0, st>>>(a);
+    }
+    const dim3 g2(static_cast<uint32_t>(a.n_head), static_cast<uint32_t>(B));
+    attn_decode_reduce_kernel<FMT != fn::kv::kv_f16><<<g2, HD, 0, st>>>(a.part, gate, out, a.n_head, HD);
+}
+
+void dispatch_decode_x(int32_t fmt, int32_t head_dim, const fn::kv::decode_args & a, bool dca, const float * gate,
+                       float * out, int32_t B, cudaStream_t st) {
+#define FNFL_Q35_DX(F, H) \
+    if (fmt == (F) && head_dim == (H)) { launch_decode_x<F, H>(a, dca, gate, out, B, st); return; }
+    FNFL_Q35_DX(fn::kv::kv_f16, 256)
+    FNFL_Q35_DX(fn::kv::kv_f16, 128)
+    FNFL_Q35_DX(fn::kv::kv_q4, 256)
+    FNFL_Q35_DX(fn::kv::kv_q4, 128)
+    FNFL_Q35_DX(fn::kv::kv_q3, 256)
+    FNFL_Q35_DX(fn::kv::kv_q3, 128)
+#undef FNFL_Q35_DX
+}
+
+fn::kv::decode_args make_decode_args(const float * q, const uint16_t * k_cache, const uint16_t * v_cache, float * part,
+                                     const int32_t * d_pos, int32_t host_pos, int32_t n_head, int32_t n_kv,
+                                     int32_t head_dim, const attn_cfg & cfg, int32_t n_rot, float base) {
+    fn::kv::decode_args a{};
+    a.q         = q;
+    a.k_cache   = reinterpret_cast<const uint8_t *>(k_cache);
+    a.v_cache   = reinterpret_cast<const uint8_t *>(v_cache);
+    a.part      = part;
+    a.d_pos     = d_pos;
+    a.host_pos  = host_pos;
+    a.n_head    = n_head;
+    a.n_kv      = n_kv;
+    a.n_splits  = k_attn_splits;
+    a.row_bytes = kv_row_bytes(cfg.fmt, head_dim);
+    a.rope      = cfg.rope;
+    a.n_rot     = n_rot;
+    a.freq_base = base;
+    return a;
+}
+
+bool env_legacy_fp16_attn() {
+    static const bool legacy = []() {
+        const char * s = std::getenv("CHINOOK_QWEN35_LEGACY_ATTN");
+        if (s == nullptr || s[0] == '\0') return false;
+        return s[0] == '1' || s[0] == 't' || s[0] == 'T' || s[0] == 'y' || s[0] == 'Y';
+    }();
+    return legacy;
+}
+
+} // namespace
 
 void attn_qkv_prep(const float * q_full, const float * k_in, const float * v_in,
                    const float * q_norm, const float * k_norm,
@@ -3542,34 +3693,105 @@ void attn_qkv_prep(const float * q_full, const float * k_in, const float * v_in,
                    uint16_t * k_cache, uint16_t * v_cache,
                    const int32_t * d_pos, int32_t host_pos, bool use_dev_pos,
                    int32_t B, int32_t n_head, int32_t n_kv, int32_t head_dim,
-                   int32_t n_rot, float rope_freq_base, float rms_eps, void * stream) {
+                   int32_t n_rot, float rope_freq_base, float rms_eps, void * stream, const attn_cfg & cfg) {
     const dim3 grid(static_cast<uint32_t>(n_head + n_kv), static_cast<uint32_t>(B));
-    attn_qkv_prep_kernel<<<grid, head_dim, 0, static_cast<cudaStream_t>(stream)>>>(
-        q_full, k_in, v_in, q_norm, k_norm, q_out, gate_out, k_cache, v_cache,
-        d_pos, host_pos, use_dev_pos ? 1 : 0, n_head, n_kv, head_dim, n_rot, rope_freq_base, rms_eps);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const bool rx = cfg.rope.mode != fn::kv::rope_none;
+    switch (cfg.fmt) {
+        case kv_fmt::fwht_q4:
+            launch_qkv_prep_fmt<fn::kv::kv_q4>(rx, grid, head_dim, st, q_full, k_in, v_in, q_norm, k_norm, q_out,
+                                               gate_out, k_cache, v_cache, d_pos, host_pos, use_dev_pos ? 1 : 0,
+                                               n_head, n_kv, n_rot, rope_freq_base, rms_eps, cfg.rope);
+            break;
+        case kv_fmt::fwht_q3:
+            launch_qkv_prep_fmt<fn::kv::kv_q3>(rx, grid, head_dim, st, q_full, k_in, v_in, q_norm, k_norm, q_out,
+                                               gate_out, k_cache, v_cache, d_pos, host_pos, use_dev_pos ? 1 : 0,
+                                               n_head, n_kv, n_rot, rope_freq_base, rms_eps, cfg.rope);
+            break;
+        default:
+            launch_qkv_prep_fmt<fn::kv::kv_f16>(rx, grid, head_dim, st, q_full, k_in, v_in, q_norm, k_norm, q_out,
+                                                gate_out, k_cache, v_cache, d_pos, host_pos, use_dev_pos ? 1 : 0,
+                                                n_head, n_kv, n_rot, rope_freq_base, rms_eps, cfg.rope);
+            break;
+    }
 }
 
 void attn_decode(const float * q, const float * gate,
                  const uint16_t * k_cache, const uint16_t * v_cache,
                  float * part, float * out,
                  const int32_t * d_pos, int32_t B,
-                 int32_t n_head, int32_t n_kv, int32_t head_dim, void * stream) {
+                 int32_t n_head, int32_t n_kv, int32_t head_dim, void * stream,
+                 const attn_cfg & cfg, int32_t n_rot, float rope_freq_base) {
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const bool dca = cfg.rope.mode == fn::kv::rope_dca;
+    const bool use_warp_fp16 = (head_dim == 256 || head_dim == 128) && !cfg.legacy_fp16 && !env_legacy_fp16_attn();
+    if (cfg.fmt != kv_fmt::f16 || dca || use_warp_fp16) {
+        const fn::kv::decode_args a = make_decode_args(q, k_cache, v_cache, part, d_pos, 0, n_head, n_kv, head_dim,
+                                                       cfg, n_rot, rope_freq_base);
+        dispatch_decode_x(fmt_id(cfg.fmt), head_dim, a, dca, gate, out, B, st);
+        return;
+    }
     const dim3 g1(static_cast<uint32_t>(k_attn_splits), static_cast<uint32_t>(n_head), static_cast<uint32_t>(B));
     attn_decode_split_kernel<<<g1, head_dim, 0, st>>>(q, k_cache, v_cache, part, d_pos, n_head, n_kv, head_dim);
     const dim3 g2(static_cast<uint32_t>(n_head), static_cast<uint32_t>(B));
-    attn_decode_reduce_kernel<<<g2, head_dim, 0, st>>>(part, gate, out, n_head, head_dim);
+    attn_decode_reduce_kernel<false><<<g2, head_dim, 0, st>>>(part, gate, out, n_head, head_dim);
 }
 
 void attn_prefill(const float * q, const float * gate,
                   const uint16_t * k_cache, const uint16_t * v_cache,
                   float * out, int32_t host_pos, int32_t T,
-                  int32_t n_head, int32_t n_kv, int32_t head_dim, void * stream) {
+                  int32_t n_head, int32_t n_kv, int32_t head_dim, void * stream,
+                  const attn_cfg & cfg, float * part, int32_t n_rot, float rope_freq_base) {
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (cfg.rope.mode == fn::kv::rope_dca) {
+        // DCA: each row needs its own three query rotations, so the rows go through the split-KV decode kernel in
+        // batches that fit attn_part (k_max_verify rows of 32 splits = 2 k_max_verify rows of k_attn_splits)
+        constexpr int32_t rows = k_max_verify * 32 / k_attn_splits;
+        for (int32_t r0 = 0; r0 < T; r0 += rows) {
+            const int32_t nb  = T - r0 < rows ? T - r0 : rows;
+            const int64_t off = static_cast<int64_t>(r0) * n_head * head_dim;
+            const fn::kv::decode_args a = make_decode_args(q + off, k_cache, v_cache, part, nullptr, host_pos + r0,
+                                                           n_head, n_kv, head_dim, cfg, n_rot, rope_freq_base);
+            dispatch_decode_x(fmt_id(cfg.fmt), head_dim, a, true, gate + off, out + off, nb, st);
+        }
+        return;
+    }
+    if (fn::fattn::enabled() && cfg.fmt == kv_fmt::f16 && (head_dim == 256 || head_dim == 128)) {
+        fn::fattn::params fp;
+        fp.q        = q;
+        fp.ldq      = n_head * head_dim;
+        fp.gate     = gate;
+        fp.k_cache  = k_cache;
+        fp.v_cache  = v_cache;
+        fp.out      = out;
+        fp.ldo      = n_head * head_dim;
+        fp.n_q      = n_head;
+        fp.n_kv     = n_kv;
+        fp.host_pos = host_pos;
+        fp.T        = T;
+        fp.scale    = 1.0f / std::sqrt(static_cast<float>(head_dim));
+        if (head_dim == 256) {
+            fn::fattn::launch_prefill<256, false, true>(fp, st);
+        } else {
+            fn::fattn::launch_prefill<128, false, true>(fp, st);
+        }
+        return;
+    }
     if (head_dim == 256 || head_dim == 128) {
         const int32_t g_ratio = n_head / n_kv;
         const int32_t n_q     = T * g_ratio;
         const dim3    grid(static_cast<uint32_t>((n_q + 15) / 16), static_cast<uint32_t>(n_kv));
+        if (cfg.fmt == kv_fmt::fwht_q4 || cfg.fmt == kv_fmt::fwht_q3) {
+            const bool q4 = cfg.fmt == kv_fmt::fwht_q4;
+            if (head_dim == 256) {
+                if (q4) attn_prefill_gqa_kernel<256, fn::kv::kv_q4><<<grid, 256, 0, st>>>(q, gate, k_cache, v_cache, out, host_pos, T, n_head, n_kv);
+                else    attn_prefill_gqa_kernel<256, fn::kv::kv_q3><<<grid, 256, 0, st>>>(q, gate, k_cache, v_cache, out, host_pos, T, n_head, n_kv);
+            } else {
+                if (q4) attn_prefill_gqa_kernel<128, fn::kv::kv_q4><<<grid, 256, 0, st>>>(q, gate, k_cache, v_cache, out, host_pos, T, n_head, n_kv);
+                else    attn_prefill_gqa_kernel<128, fn::kv::kv_q3><<<grid, 256, 0, st>>>(q, gate, k_cache, v_cache, out, host_pos, T, n_head, n_kv);
+            }
+            return;
+        }
         if (head_dim == 256) {
             attn_prefill_gqa_kernel<256><<<grid, 256, 0, st>>>(q, gate, k_cache, v_cache, out, host_pos, T, n_head, n_kv);
         } else {

@@ -8,6 +8,7 @@
 
 #include "fn/kernels/gdn/gdn.h"
 #include "fn/kernels/ple/ple.h"
+#include "fn/kernels/qsa/qsa.h"
 #include "fn/kernels/round/version.h"
 #include "fn/model/shapes.h"
 
@@ -40,16 +41,30 @@ constexpr int32_t prefill_stage_rows = 2048;
 #else
 constexpr int32_t prefill_stage_rows = 8192;
 #endif
-// BG3: a slot's checkpoints (FC-ST1): every multiple of 8,192 within its context and one prompt-end checkpoint
-// HR4 (PR E, host-RAM measurement lever, off by default): FNFL_CKPT_PER_SLOT=N (1 .. the default) caps the book; a
-// full book replaces the slot's oldest entry (checkpoint_book), so fewer entries trade prefix reuse for pinned RAM
+constexpr int32_t min_prompt_chunk_rows = 512;
+
+// Runtime prefill chunk size validation and resolution (--fnfl-prompt-chunk / CHINOOK_PROMPT_CHUNK, with
+// FNFL_SINGLE_CHUNK fallback on single-card resident). Valid sizes are multiples of 256 in
+// [min_prompt_chunk_rows, prefill_stage_rows], so every half (rows / 2) is a multiple of 64 (GDN block) and 4 (slice).
+inline bool valid_prompt_chunk_rows(int32_t rows) {
+    return rows >= min_prompt_chunk_rows && rows <= prefill_stage_rows && rows % 256 == 0;
+}
+int32_t resolve_prompt_chunk_rows(int32_t requested, bool single, bool expert_cache);
+// BG3: a slot's checkpoints (FC-ST1): every multiple of 8,192 within its context and one prompt-end checkpoint.
+// Default caps at 33 per slot (matching 262,144 cells = ~8.87 GiB pinned host RAM for 4 slots) so 1M-cell slots do not
+// balloon pinned RAM to 34.7 GiB; checkpoint_book keeps the newest 32 multiples plus prompt-end via LRU replacement.
+// HR4 (PR E): FNFL_CKPT_PER_SLOT=N (1 .. full) overrides the per-slot count up or down.
 inline int32_t prefill_checkpoints_per_slot(int32_t n_cells) {
+    constexpr int32_t default_cap = 33;
     const int32_t full = (n_cells > 0 ? n_cells / 8192 : 0) + 1;
-    static const int32_t cap = [] {
+    static const int32_t env_cap = [] {
         const char * v = std::getenv("FNFL_CKPT_PER_SLOT");
         return v != nullptr ? std::atoi(v) : 0;
     }();
-    return cap >= 1 && cap < full ? cap : full;
+    if (env_cap >= 1) {
+        return env_cap < full ? env_cap : full;
+    }
+    return default_cap < full ? default_cap : full;
 }
 
 // TTTS1: the layers and extras one box holds (the split's stage). The whole model by default. The split's front holds
@@ -103,10 +118,13 @@ struct state_params {
     // full norms only (the prompt path reads the peer's HC and PLE tensors where they are resident)
     bool single = false;
     bool expert_cache = false; // HR1: FNFL_SINGLE_CHUNK applies to single-card resident only (not the expert cache)
+    int32_t prompt_chunk_rows = 0; // --fnfl-prompt-chunk (0: build default / FNFL_SINGLE_CHUNK fallback)
     // KV8 (--fnfl-kv-format q8; the switch ends at KV8's disposition): "target KV (K0)" in the 8-bit format: each
     // QSA layer's K and V int8 codes [cells][256], then the parts "K scales" and "V scales", FP16 [cells][64], cell-major
     // (cell c, QSA layer o, group g at [c * 64 + 4 o + g]; fn/kernels/qsa/kv_q8.cuh). Two devices, resident only
     bool kv_q8 = false;
+    // Feature #13 (--fnfl-qsa-cert / CHINOOK_QSA_CERT=1): allocate SYM_INT8 coarse summary classes & cert scratch (0 bytes when false)
+    bool qsa_cert = false;
     window  win;  // TTTS1: the box's layers and extras (whole by default)
     // TTTS2: output.weight is Q8_0 or Q6_K (Qwen4 UD-Q4_K_XL): the draft head copy holds the matching rows
     bool            head_q8    = false;
@@ -167,7 +185,12 @@ constexpr int32_t kv_page_cells = 16384;
 // a chunk while the live reader's chunk stays suspended in the main arena
 constexpr int32_t lane_rows = 4096;
 constexpr int32_t lane_half_rows = 2048;
-std::vector<buffer_class> lane_classes();
+inline int32_t resolve_lane1_rows(int32_t chunk_rows) {
+    constexpr int32_t cap = lane_rows < prefill_stage_rows ? lane_rows : prefill_stage_rows;
+    return chunk_rows > 0 && chunk_rows < cap ? chunk_rows : cap;
+}
+std::vector<buffer_class> lane_classes(int32_t max_cells = fn::qsa::max_cells,
+                                       int32_t max_lane_rows = resolve_lane1_rows(prefill_stage_rows));
 
 // VIS1 Stage B (a vision projector loaded, on the box that embeds: win.ple()): the vision service's memory, in three
 // classes (vision_classes, in this order). "vision weights (VIS1)": the encoder's share of the projector (card 0:
@@ -184,7 +207,7 @@ struct vision_params {
     int64_t scratch      = 0;
     int64_t patch_stage  = 0;
     int32_t lanes        = 1;
-    int32_t lane_rows[2] = { 8192, fn::model::lane_rows };  // lane 0: pf_chunk_rows
+    int32_t lane_rows[2] = { prefill_stage_rows, resolve_lane1_rows(prefill_stage_rows) };  // lane 0: prompt_chunk_rows
     // the split's back: the rope planes and their slots only (it embeds nothing: no weights, scratch or rows)
     bool    planes_only  = false;
     // one box (it drafts over the rows it supplies): the weights class's image-token row on each card, the draft's

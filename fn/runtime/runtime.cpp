@@ -1,6 +1,7 @@
 #include "fn/runtime/runtime.h"
 #include "fn/runtime/state_blob.h"
 
+#include "fn/kernels/experts/experts.h"
 #include "fn/model/kv_pool.h"
 #include "fn/model/model.h"
 #include "fn/runtime/nvtx.h"
@@ -113,8 +114,8 @@ bool step(target & t, int32_t budget, int32_t d_max, const std::vector<int32_t> 
     if (budget < 1) {
         return fail(err, "step: no token budget left");
     }
-    if (d_max < 1 || d_max > max_spec_d) {
-        return fail(err, "step: d " + std::to_string(d_max) + " outside 1 .. " + std::to_string(max_spec_d));
+    if (d_max < 0 || d_max > max_spec_d) {
+        return fail(err, "step: d " + std::to_string(d_max) + " outside 0 .. " + std::to_string(max_spec_d));
     }
     round_result r;
     if (t.slot().u == 0) {
@@ -127,8 +128,8 @@ bool step(target & t, int32_t budget, int32_t d_max, const std::vector<int32_t> 
         s.out[0] = r.out[0];
         s.waits = 1;
         s.to_one_s = after(t0, r.t_done_s);
-    } else if (budget == 1) {
-        // one token left: a generate round (B <= budget, FC-RD1)
+    } else if (budget == 1 || d_max == 0) {
+        // one token left or drafting disabled: a generate round (B <= budget, FC-RD1)
         if (!t.generate(r, err)) {
             return false;
         }
@@ -202,48 +203,53 @@ int32_t lookup_min_props() {
     return g_lookup_props.load(std::memory_order_relaxed);
 }
 
-int32_t lookup_propose(const std::vector<int32_t> & tok, int32_t m, int32_t max_n, int32_t * prop) {
-    const int64_t L = static_cast<int64_t>(tok.size());
-    if (m < 1 || max_n < 1 || L < m + 1) {
-        return 0;
-    }
-    const int32_t * key = tok.data() + (L - m);
-    // the most recent earlier occurrence: start positions i < L - m, scanned backwards
-    for (int64_t i = L - m - 1; i >= 0; --i) {
-        if (tok[static_cast<size_t>(i)] != key[0] || std::memcmp(tok.data() + i, key, sizeof(int32_t) * m) != 0) {
-            continue;
-        }
-        const int64_t from = i + m; // the tokens that followed it (from < L)
-        const int32_t n = static_cast<int32_t>(std::min<int64_t>(max_n, L - from));
-        for (int32_t k = 0; k < n; ++k) {
-            prop[k] = tok[static_cast<size_t>(from + k)];
-        }
-        return n;
-    }
-    return 0;
-}
-
 #ifdef FNFL_PASCAL
 // Pascal 48 KiB smem cap: Qwen4 gate_up fits B <= 6 (45.4-47.4 KiB), so DFlash2/lookup cap at d = 5.
 constexpr int32_t max_spec_d_eff = 5;
 #else
-constexpr int32_t max_spec_d_eff = max_spec_d;
+// The experts' routing capacity caps a verification at fn::experts::max_rows rows (5 on Flash-Next or extended top-k,
+// 8 on stock Qwen4), so DFlash2 / lookup drafts cap at max_rows - 1.
+constexpr int32_t max_spec_d_eff = std::min(max_spec_d, fn::experts::max_rows - 1);
 #endif
+// Hybrid DFlash2+MTP mode: MTP arm cap (Qwen4 Dec-7 MTP wins through d=3 on V100; Flash-Next stays at d=2).
+constexpr int32_t hybrid_mtp_max_d = (fn::n_layer == 40) ? 3 : 2;
 
 bool step_propose(target & t, int32_t budget, int32_t d_max, std::chrono::steady_clock::time_point t0, step_info & s,
                   std::string & err, const after_draft_fn * after_draft, bool lookup, bool allow_trunc,
                   int32_t prefer_drafter) {
     round_result r;
     const bool use_df2 = t.dflash2_on() && (prefer_drafter == 2 || (prefer_drafter == 0 && !t.mtp_on()));
-    const int32_t lookup_cap = t.dflash2_on() ? max_spec_d_eff : model::draft_max_steps;
+    const int32_t verify_cap = std::min(max_spec_d_eff, t.verify_max_d());
+    const int32_t lookup_cap = t.dflash2_on() ? verify_cap : model::draft_max_steps;
     const int32_t cap_d = use_df2 ? max_spec_d_eff : model::draft_max_steps;
     const int32_t d = std::min(std::min(d_max, cap_d), budget - 1);
     const int32_t m = lookup ? lookup_min_match() : 0;
     const fn::samp::options & so = t.sampling();
     const bool greedy = !(so.temp > 0.0f);
-    if (m > 0 && after_draft == nullptr && (greedy || (so.top_k >= 1 && so.top_k <= fn::samp::max_k))) {
+    const bool cpu_draft_ok = after_draft == nullptr && (greedy || (so.top_k >= 1 && so.top_k <= fn::samp::max_k));
+    if (lookup && t.symbolic_draft_on() && cpu_draft_ok) {
         int32_t prop[max_spec_d];
-        const int32_t n = lookup_propose(t.slot().tok, m, std::min(lookup_cap, budget - 1), prop);
+        const int32_t sym_w = std::min(verify_cap, budget - 1);
+        const int32_t n = t.symbolic_propose(sym_w, prop);
+        if (n >= 1) {
+            for (int32_t j = 0; j < n && !greedy; ++j) {
+                if (!write_point_q(t, j, prop[j], err)) {
+                    return false;
+                }
+            }
+            s.kind = 2;
+            s.d = n;
+            s.symbolic = true;
+            for (int32_t j = 0; j < n; ++j) {
+                s.prop[j] = prop[j];
+            }
+            s.to_draft_s = since(t0);
+            return true;
+        }
+    }
+    if (m > 0 && cpu_draft_ok) {
+        int32_t prop[max_spec_d];
+        const int32_t n = t.lookup_propose(m, std::min(lookup_cap, budget - 1), prop);
         if (n >= std::min(lookup_min_props(), budget - 1)) {
             for (int32_t j = 0; j < n && !greedy; ++j) {
                 if (!write_point_q(t, j, prop[j], err)) {
@@ -302,6 +308,8 @@ bool step_rest(target & t, int32_t budget, const std::vector<int32_t> & eog, std
         return false;
     }
     s.kind = 1;
+    s.lookup = false;
+    s.symbolic = false;
     s.n_out = 1;
     s.out[0] = r.out[0];
     s.waits = 2; // the draft step and the round
@@ -326,6 +334,9 @@ bool step_cut(target & t, const std::vector<int32_t> & eog, const round_result &
     s.to_verify_s = after(t0, rv.t_done_s);
     s.a = rv.n_out - 1;
     s.n_out = rv.n_out;
+    if (s.symbolic) {
+        t.symbolic_observe(s.d, s.a);
+    }
     for (int32_t j = 0; j < rv.n_out; ++j) {
         s.out[j] = rv.out[j];
     }
@@ -416,22 +427,26 @@ void engine::lost(slot_rt & x) {
 }
 
 bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std::string & err) {
-    if (m == nullptr || c.n_ctx_slot < 1 || c.draft.subset.empty()) {
+    const bool mtp_on = c.spec_d > 0 && (c.dflash2_path.empty() || c.hybrid);
+    if (m == nullptr || c.n_ctx_slot < 1 || (mtp_on && c.draft.subset.empty())) {
         return fail(err, "engine: no model, cells or draft subset");
     }
-    if (c.spec_d < 1 || c.spec_d > max_spec_d) {
-        return fail(err, "engine: the proposal count d " + std::to_string(c.spec_d) + " is outside 1 .. " +
+    if (c.spec_d < 0 || c.spec_d > max_spec_d) {
+        return fail(err, "engine: the proposal count d " + std::to_string(c.spec_d) + " is outside 0 .. " +
                              std::to_string(max_spec_d));
     }
 #if (defined(FNFL_HIP) || defined(FNFL_SMEM_64K)) && defined(FNFL_MODEL_FN)
     if (c.spec_d > 2) {
-        return fail(err, "engine: Flash-Next on 64 KiB shared-memory targets supports --fnfl-spec-d 1..2 (got " +
+        return fail(err, "engine: Flash-Next on 64 KiB shared-memory targets supports --fnfl-spec-d 0..2 (got " +
                              std::to_string(c.spec_d) + ")");
     }
 #endif
     m_ = std::move(m);
     c_ = c;
-    c_.draft.on = c_.dflash2_path.empty() || c_.hybrid; // speculation is the served path (MTP, DFlash2, or Hybrid)
+    c_.draft.on = c_.spec_d > 0 && (c_.dflash2_path.empty() || c_.hybrid); // speculation is the served path (MTP, DFlash2, or Hybrid); spec_d=0 disables drafting
+    if (c_.draft.on && m_->skip_draft) {
+        return fail(err, "engine: MTP drafting requested but draft weights were skipped at load");
+    }
     const int32_t n = m_->n_slots;
     // MU1: 2..4 slots on resident TP; MXMU1: two on one card with the expert cache and the host-backed KV
     const bool one_card = m_->single && m_->kv_host && c_.experts != nullptr;
@@ -450,6 +465,7 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     }
     target_options o;
     o.model_path = c_.model_path;
+    o.ple_gguf   = c_.ple_gguf;
     o.timeout_s = c_.timeout_s;
     o.sample = true;
     o.sampling = fn::samp::options(); // the launch sampling until a request sets its own
@@ -457,8 +473,14 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
     o.sampling.top_k = c_.top_k;
     o.sampling.top_p = c_.top_p;
     o.sampling.min_p = c_.min_p;
+    o.sampling.penalty_last_n = c_.penalty_last_n;
+    o.sampling.penalty_repeat = c_.penalty_repeat;
+    o.sampling.penalty_freq = c_.penalty_freq;
+    o.sampling.penalty_present = c_.penalty_present;
     o.draft = c_.draft;
     o.mtp_tau = c_.mtp_tau;
+    o.symbolic_draft = c_.symbolic_draft;
+    o.symbolic_tok = c_.symbolic_tok;
     o.draft.on       = c_.draft.on && c_.stage != 1;  // TTTS1: the draft is the back's
     o.both_paths = true;
     o.eager = c_.eager;
@@ -486,9 +508,10 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         o.ple_use = &ple_use_;
         o.eager_uses = u_;
     }
-    if (!c_.dflash2_path.empty()) {
+    if (c_.spec_d > 0 && !c_.dflash2_path.empty()) {
         df2_ = std::make_unique<fn::dflash2::engine>();
-        if (!df2_->init(c_.dflash2_path, n, m_->device[0], c_.dflash2_tap_pre, err, m_->device[1], c_.dflash2_retrieve)) {
+        if (!df2_->init(c_.dflash2_path, n, m_->device[0], c_.dflash2_tap_pre, err, m_->device[1],
+                        c_.dflash2_retrieve, 2, c_.dflash2_far_cap)) {
             return false;
         }
         o.dflash2 = df2_.get();
@@ -524,11 +547,12 @@ bool engine::init(std::unique_ptr<model::model> m, const engine_config & c, std:
         }
         adaptive_cascade unused_c;
         const bool df2_only = df2_ != nullptr && !c_.hybrid;
-        const bool arm_adapt = c_.adaptive_d && !(df2_only && c_.dflash2_tau != 0.0f);
+        const bool arm_adapt = c_.spec_d > 0 && c_.adaptive_d && !(df2_only && c_.dflash2_tau != 0.0f);
+        const int64_t row_frac_pm = (!df2_only && c_.experts) ? adaptive_depth::k_cached_row_frac_pm : 0;
         fnfl_arm_adaptive(s_[size_t(i)].adapt_d, unused_c, arm_adapt, c_.adaptive_window,
                           c_.adaptive_cooldown, c_.adaptive_margin, false,
                           df2_only ? adaptive_depth::k_delta_ms_dflash2 : adaptive_depth::k_delta_ms_qwen4,
-                          df2_only ? max_spec_d : model::draft_max_steps);
+                          df2_only ? max_spec_d_eff : model::draft_max_steps, row_frac_pm);
     }
     target * const t0 = s_[0].t.get();
     if (df2_ != nullptr && !t0->init_dflash2_mask(err)) {
@@ -637,14 +661,17 @@ std::string engine::settings() const {
         eog += (i ? "," : "") + std::to_string(c_.eog[i]);
     }
     const target * t = s_.empty() ? nullptr : s_[0].t.get();
+    const bool draft_active = c_.draft.on || df2_ != nullptr;
     char buf[1536];
     snprintf(buf, sizeof(buf),
-             "FNFL settings: slots %d; cells %d; draft on, attention %s (SP2's switch), d %d, subset %s; "
+             "FNFL settings: slots %d; cells %d; draft %s, attention %s (SP2's switch), d %d, subset %s; "
              "end-of-generation IDs [%s]; launch sampler T %.2f top-k %d top-p %.2f min-p %.2f (per request: "
              "fnfl_set_sampling); decision variants captured: 2 (the second: %d graphs, %.3f s, %.1f / %.1f MiB on "
              "cards 0 / 1); test-fail-step %d (SV1 test switch, 0 off); step log %s (SV1 test switch); executor %s "
              "(ME3; graphs %.1f / %.1f MiB on cards 0 / 1); adaptive depth %s (J12: window %d, cooldown %d, margin %d per-mille)",
-             n_slots(), c_.n_ctx_slot, (df2_ != nullptr ? "dflash2" : c_.draft.attention.c_str()), c_.spec_d, (df2_ != nullptr ? c_.dflash2_path.c_str() : c_.draft.subset.c_str()), eog.c_str(),
+             n_slots(), c_.n_ctx_slot, draft_active ? "on" : "off",
+             draft_active ? (df2_ != nullptr ? "dflash2" : c_.draft.attention.c_str()) : "off",
+             c_.spec_d, draft_active ? (df2_ != nullptr ? c_.dflash2_path.c_str() : c_.draft.subset.c_str()) : "off", eog.c_str(),
              s_.empty() ? 0.0 : double(s_[0].req.sampling.temp), s_.empty() ? 0 : s_[0].req.sampling.top_k,
              s_.empty() ? 0.0 : double(s_[0].req.sampling.top_p), s_.empty() ? 0.0 : double(s_[0].req.sampling.min_p),
              t ? t->variant_captures() : 0, t ? t->variant_capture_s() : 0.0,
@@ -757,7 +784,7 @@ void engine::finish(slot_rt & x, const char * ended) {
     if (c_.adaptive_d || (df2_ != nullptr && c_.dflash2_tau != 0.0f) || (df2_ == nullptr && c_.mtp_tau != 0.0f)) {
         int32_t adapt_spec = 0;
         for (const step_info & st : x.steps) {
-            adapt_spec += (st.kind == 2 && !st.lookup) ? 1 : 0;
+            adapt_spec += (st.kind == 2 && !st.lookup && !st.symbolic) ? 1 : 0;
         }
         if (adapt_spec > 0) {
             fprintf(stderr,
@@ -822,7 +849,7 @@ void engine::finish(slot_rt & x, const char * ended) {
         own_s += w / 1e3;
     }
     s.span_s = x.steps.empty() ? 0.0 : x.t_span_s;
-    char buf[1600];
+    char buf[2048];
     // MU1: the slot last, so the line's fields parse as the one-slot engine's (reconcile_run.py's FNFL_REQ_RE)
     // FMU2: and the speculative steps whose verify round was a joint round's lane, before it
     int32_t joints = 0;
@@ -844,8 +871,21 @@ void engine::finish(slot_rt & x, const char * ended) {
                  lk_steps ? double(lk_props) / lk_steps : 0.0, lk_steps ? double(lk_acc) / lk_steps : 0.0,
                  lk_steps ? double(lk_out) / lk_steps : 0.0);
     }
+    char sym[256] = "";
+    if (x.t->symbolic_draft_on()) {
+        const symbolic_stats & ss = x.t->symbolic_stats_cur();
+        snprintf(sym, sizeof(sym),
+                 "; symbolic steps %lld (proposals %lld [%.3f/step], accepted %lld [%.3f/step, %.1f%%], "
+                 "disengagements %lld%s)",
+                 static_cast<long long>(ss.rounds), static_cast<long long>(ss.proposals),
+                 ss.rounds ? double(ss.proposals) / ss.rounds : 0.0, static_cast<long long>(ss.accepted),
+                 ss.rounds ? double(ss.accepted) / ss.rounds : 0.0,
+                 ss.proposals ? 100.0 * double(ss.accepted) / ss.proposals : 0.0,
+                 static_cast<long long>(ss.disengagements),
+                 ss.rule_kind.empty() ? "" : (std::string(", rule=") + ss.rule_kind).c_str());
+    }
     const std::string who =
-        std::string(lk) +
+        std::string(lk) + std::string(sym) +
         (n_slots() > 1 ? "; joint rounds " + std::to_string(joints) + "; slot " + std::to_string(x.t->slot_index())
                        : std::string());
     snprintf(buf, sizeof(buf),
@@ -1142,6 +1182,7 @@ run_status engine::prefill(int32_t                           slot,
         pf_->drop_all();
         return failed(run_status::error, "prefill: " + err_);
     }
+    t.symbolic_on_prompt_ready();
     return run_status::ok;
 }
 
@@ -1184,6 +1225,7 @@ run_status engine::restore_ready(const ready_state & s) {
     x.keep.clear();
     x.n_gen = 0;
     x.steps.clear();
+    x.t->symbolic_on_prompt_ready();
     return run_status::ok;
 }
 
@@ -1223,10 +1265,7 @@ run_status engine::step_enter(int32_t slot, const int32_t * out, int32_t & b) {
     }
     b = budget(x);
     if (b < 1) {
-        if (!x.steps.empty()) {
-            return failed(run_status::bad_request, "step: no token budget left (max_tokens or the context)");
-        }
-        b = 1; // a request's first step (the bootstrap) always returns its token
+        return failed(run_status::bad_request, "step: no token budget left (max_tokens or the context)");
     }
     b = think_budget(x, b);
     if (m_->pool != nullptr && int64_t(x.t->slot().tok.size()) + step_cells > x.cells) {
@@ -1254,12 +1293,13 @@ run_status engine::step_enter(int32_t slot, const int32_t * out, int32_t & b) {
 }
 
 run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end, int32_t * d_out,
-                        int32_t * a_out, bool * lookup_out) {
+                        int32_t * a_out, bool * lookup_out, bool * symbolic_out) {
     n_out = 0;
     end = false;
     if (d_out != nullptr) { *d_out = 0; }
     if (a_out != nullptr) { *a_out = 0; }
     if (lookup_out != nullptr) { *lookup_out = false; }
+    if (symbolic_out != nullptr) { *symbolic_out = false; }
     const double     t0 = pace::clock_ms();
     int32_t b = 0;
     const run_status rs = step_enter(slot, out, b);
@@ -1271,13 +1311,15 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
     slot_rt & x = s_[size_t(slot)];
     const bool df2_only = df2_ != nullptr && !c_.hybrid;
     const bool arm_adapt = c_.adaptive_d && !(df2_only && c_.dflash2_tau != 0.0f);
+    const int64_t row_frac_pm = (!df2_only && c_.experts) ? adaptive_depth::k_cached_row_frac_pm : 0;
     if (x.adapt_d.on != arm_adapt || x.adapt_d.window != c_.adaptive_window ||
-        x.adapt_d.cooldown != c_.adaptive_cooldown || x.adapt_d.margin != c_.adaptive_margin) {
+        x.adapt_d.cooldown != c_.adaptive_cooldown || x.adapt_d.margin != c_.adaptive_margin ||
+        x.adapt_d.row_frac_pm != row_frac_pm) {
         adaptive_cascade unused_c;
         fnfl_arm_adaptive(x.adapt_d, unused_c, arm_adapt, c_.adaptive_window,
                           c_.adaptive_cooldown, c_.adaptive_margin, false,
                           df2_only ? adaptive_depth::k_delta_ms_dflash2 : adaptive_depth::k_delta_ms_qwen4,
-                          df2_only ? max_spec_d_eff : model::draft_max_steps);
+                          df2_only ? max_spec_d_eff : model::draft_max_steps, row_frac_pm);
     }
     int32_t prefer_drafter = 0;
     int32_t spec_d = x.adapt_d.depth_or(c_.spec_d);
@@ -1288,13 +1330,13 @@ run_status engine::step(int32_t slot, int32_t * out, int32_t & n_out, bool & end
             spec_d = max_spec_d_eff;
         } else {
             prefer_drafter = 1;
-            const int32_t mtp_base = std::min(c_.spec_d, 2);
+            const int32_t mtp_base = std::min(c_.spec_d, hybrid_mtp_max_d);
             spec_d = std::min(x.adapt_d.depth_or(mtp_base), model::draft_max_steps);
         }
     }
     step_info s;
     const bool ran = runtime::step(*x.t, b, spec_d, eog(slot), s, err_, nullptr, &x.think, prefer_drafter);
-    const run_status st   = step_leave(slot, ran, s, out, n_out, end, d_out, a_out, lookup_out);
+    const run_status st   = step_leave(slot, ran, s, out, n_out, end, d_out, a_out, lookup_out, symbolic_out);
     const bool       left = st != run_status::ok || end;
     pace_steps(&slot, 1, t0, &left);
     return st;
@@ -1339,11 +1381,12 @@ void engine::step_joint(const int32_t * slots, int32_t n, joint_step_out * res) 
 }
 
 run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32_t * out, int32_t & n_out, bool & end,
-                              int32_t * d_out, int32_t * a_out, bool * lookup_out) {
+                              int32_t * d_out, int32_t * a_out, bool * lookup_out, bool * symbolic_out) {
     slot_rt & x = s_[size_t(slot)];
     if (d_out != nullptr) { *d_out = 0; }
     if (a_out != nullptr) { *a_out = 0; }
     if (lookup_out != nullptr) { *lookup_out = false; }
+    if (symbolic_out != nullptr) { *symbolic_out = false; }
     x.think_forced = 0;
     for (int32_t j = 0; j < max_step_tokens; ++j) {
         x.think_add[j] = 0;
@@ -1366,17 +1409,18 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
         if (d_out != nullptr) { *d_out = s.d; }
         if (a_out != nullptr) { *a_out = s.a; }
         if (lookup_out != nullptr) { *lookup_out = s.lookup; }
-        if (!s.lookup) {
+        if (symbolic_out != nullptr) { *symbolic_out = s.symbolic; }
+        if (!s.lookup && !s.symbolic) {
             if (c_.hybrid && df2_ != nullptr) {
-                if (!s.joint) {
+                if (!s.joint_d) {
                     x.hpick.observe(s.n_out, s.wall_s);
                 }
-                if (s.joint || x.hpick.last_arm == 1) {
+                if (s.joint_d || x.hpick.last_arm == 1) {
                     if (s.d >= 1 && s.d <= max_spec_d) {
                         ++x.adapt_d.d_used[s.d];
                     }
                 } else if (c_.adaptive_d) {
-                    const int32_t mtp_base = std::min(c_.spec_d, 2);
+                    const int32_t mtp_base = std::min(c_.spec_d, hybrid_mtp_max_d);
                     const int32_t d_obs = (c_.mtp_tau != 0.0f) ? x.adapt_d.depth_or(mtp_base) : s.d;
                     x.adapt_d.observe(mtp_base, d_obs, s.a, s.wall_s * 1e3);
                     if (c_.mtp_tau != 0.0f && s.d != d_obs &&
@@ -1390,6 +1434,13 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
                     }
                 }
             } else if (df2_ != nullptr && c_.dflash2_tau != 0.0f) {
+                if (s.d >= 1 && s.d <= max_spec_d) {
+                    ++x.adapt_d.d_used[s.d];
+                }
+            } else if (s.joint_d) {
+                // a joint round's depth is the membership's and its wall every lane's: neither is this slot's own
+                // economics, so the controller does not learn from it (the hybrid path's rule above), nor from a member
+                // that left the round and verified alone
                 if (s.d >= 1 && s.d <= max_spec_d) {
                     ++x.adapt_d.d_used[s.d];
                 }
@@ -1410,6 +1461,7 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
     }
     // GLFL16 thinking budget: the step's tokens counted (each emitted token once: a rejected proposal never is);
     // FBH1 A3: counted without a budget too, when the request names the reasoning sequences
+    const bool was_loop_broken = x.think.loop_broken();
     for (int32_t j = 0; j < s.n_out && x.think.tracks(); ++j) {
         if (x.think.forced() == s.out[j]) {
             x.think_forced |= 1u << uint32_t(j);
@@ -1417,6 +1469,11 @@ run_status engine::step_leave(int32_t slot, bool ran, const step_info & s, int32
         const int32_t e0 = x.think.extra_n();
         x.think_add[j] = x.think.observe(s.out[j]);
         x.think_extra[j] = x.think.extra_n() - e0;
+    }
+    if (!was_loop_broken && x.think.loop_broken()) {
+        fprintf(stderr, "FNFL: reasoning loop detected on slot %d after %d reasoning tokens; forcing end of thinking\n",
+                slot, x.think.counted());
+        fflush(stderr);
     }
     if (c_.record_hash && !x.t->stage_front()) {
         // TTTS1: the step's decision hash (spec run's records; a front stage's comes from the back)
@@ -1487,10 +1544,10 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
         slot_rt &      xk = s_[size_t(slots[k])];
         const target & t  = *xk.t;
         const bool     joint_df2 = (df2_ != nullptr && !c_.hybrid);
-        const int32_t  mtp_base  = c_.hybrid ? std::min(c_.spec_d, 2) : c_.spec_d;
+        const int32_t  mtp_base  = c_.hybrid ? std::min(c_.spec_d, hybrid_mtp_max_d) : c_.spec_d;
         const int32_t  dk = joint_df2 ? std::min(c_.spec_d, model::joint_lane_rows - 1)
                                       : xk.adapt_d.depth_or(mtp_base);  // J12 (off: c_.spec_d exactly)
-        const bool     lane = joint_ != nullptr && !joint_off_ && t.graph_executor() != joint_->eager() &&
+        const bool     lane = dk > 0 && joint_ != nullptr && !joint_off_ && t.graph_executor() != joint_->eager() &&
                               t.slot().u != 0 && b[k] >= 2 &&
                               std::min(dk, b[k] - 1) == dk;  // FMS13: the round's full d, any d in 1 .. 4
         (lane ? mem : alone).push_back(k);
@@ -1501,7 +1558,7 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
     }
     const auto leave = [&](int32_t k, bool ran, const step_info & s) {
         res[k].st = step_leave(slots[k], ran, s, res[k].out, res[k].n_out, res[k].end,
-                               &res[k].d, &res[k].a, &res[k].lookup);
+                               &res[k].d, &res[k].a, &res[k].lookup, &res[k].symbolic);
         res[k].why = res[k].st == run_status::ok ? std::string() : err_;
     };
     if (!mem.empty()) {
@@ -1512,15 +1569,18 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
         std::vector<int32_t> go;
         target * dt[fn::xchg::max_lanes] = {};
         const bool joint_df2 = (df2_ != nullptr && !c_.hybrid);
-        const int32_t mtp_base = c_.hybrid ? std::min(c_.spec_d, 2) : c_.spec_d;
+        const int32_t mtp_base = c_.hybrid ? std::min(c_.spec_d, hybrid_mtp_max_d) : c_.spec_d;
         int32_t dd = model::joint_lane_rows - 1; // J12: shared joint depth capped to joint_lane_rows - 1 (4)
         if (!joint_df2 && mem.size() >= 2) {
-            dd = std::min(dd, 2); // multi-slot MTP joint verify: d=2 avoids MoE verify saturation on 2x V100
+            // multi-slot MTP joint verify: d=2 avoids MoE verify saturation on 2x V100 (and is the fastest of 1 .. 4 on
+            // 2x RX 6900 XT: 224 / 247 / 236 / 221 t/s over two slots)
+            dd = std::min(dd, 2);
         }
         for (size_t i = 0; i < mem.size(); ++i) {
             slot_rt & xm = s_[size_t(slots[mem[i]])];
             dt[i] = xm.t.get();
             s[mem[i]].n_before = dt[i]->slot().n;
+            s[mem[i]].joint_d = true;
             if (!joint_df2) {
                 dd = std::min(dd, xm.adapt_d.depth_or(mtp_base));
             } else {
@@ -1678,7 +1738,7 @@ void engine::step_joint_body(const int32_t * slots, int32_t n, joint_step_out * 
                 dk = max_spec_d_eff;
             } else {
                 prefer_drafter = 1;
-                const int32_t mtp_base = std::min(c_.spec_d, 2);
+                const int32_t mtp_base = std::min(c_.spec_d, hybrid_mtp_max_d);
                 dk = std::min(x.adapt_d.depth_or(mtp_base), model::draft_max_steps);
             }
         }
@@ -1718,9 +1778,7 @@ int32_t engine::split_budget(int32_t slot) const {
         return -1;
     }
     const slot_rt & x = s_[size_t(slot)];
-    const int32_t   b = budget(x);
-    // a request's first step (the bootstrap) always returns its token; GLFL16: the reasoning budget's limit
-    return think_budget(x, b < 1 && x.steps.empty() ? 1 : b);
+    return think_budget(x, budget(x));
 }
 
 run_status engine::state_adopt(int32_t slot, const void * blob, int64_t bytes,
@@ -1764,6 +1822,27 @@ run_status engine::state_adopt(int32_t slot, const void * blob, int64_t bytes,
     x.adapt_d.reset_memory(); // restored conversation should not inherit the evicted slot's adaptive depth
     x.hpick.reset();
     return run_status::ok;
+}
+
+void engine::set_state_fingerprint(const uint8_t fp[32]) {
+    if (pf_ != nullptr) {
+        pf_->set_state_fingerprint(fp);
+    }
+}
+
+bool engine::state_adoptable(int32_t slot) const {
+    if (!slot_ok(slot) || pf_ == nullptr) {
+        return false;
+    }
+    return !s_[size_t(slot)].job.live && !pf_->busy();
+}
+
+bool engine::state_fingerprint(uint8_t out[32]) const {
+    if (pf_ == nullptr || out == nullptr || !ctx_fp_nonzero(pf_->state_fingerprint())) {
+        return false;
+    }
+    std::memcpy(out, pf_->state_fingerprint(), ctx_fp_bytes);
+    return true;
 }
 
 run_status engine::truncate(int32_t slot, int32_t n_keep) {
@@ -2337,6 +2416,7 @@ read_status engine::read_step(int32_t slot, int32_t n_groups, read_mode mode, co
                 x.t->set_pos_offset(x.t->images().offset_at(j.to));  // VIS1: decode's offset, off(N)
             }
             x.t->drop_pixels();
+            x.t->symbolic_on_prompt_ready();
             x.sub_ready = x.t->submitted();
             end_lines(true, -1);
             j.live = false;

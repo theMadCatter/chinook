@@ -7,6 +7,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -32,6 +33,7 @@ enum fnfl_status : int32_t {
 struct fnfl_config {
     std::string draft_subset; // the draft's subset ID file (--fnfl-draft-subset)
     std::string ple_table;    // PN1: the PLE table's residency, lazy or full (--fnfl-ple-table); empty: lazy
+    std::string ple_gguf;     // optional standalone GGUF overriding per_layer_token_embd.weight (--fnfl-ple-gguf)
     // STALL (--fnfl-ple-warm on|off): a lazy table is read in (and locked when RAM allows) on a background thread
     // once loaded; it expires when the engineer decides lazy residency keeps the warm as its only path
     bool        ple_warm = true;
@@ -48,6 +50,7 @@ struct fnfl_config {
     float       dflash2_tau     = 0.0f; // >0: stop at prob < tau; <0: EV-optimal with scale=-tau; 0: off
     float       mtp_tau         = 0.0f; // >0: MTP prob cutoff; <0: EV-optimal with scale=-tau; 0: off
     int32_t     dflash2_retrieve = 0;   // 0: off; 1..32: top-K 16-token far chunks retrieved into DFlash2 attention
+    int32_t     dflash2_far_cap  = 0;   // 0: default/env; >32768 (up to 1048576): 2-level host-backed hierarchical archive
     bool        hybrid           = false; // keep MTP active alongside DFlash2 with per-request bandit routing
     // MUP1 (--fnfl-small-read-rows N, 0 .. 8192; 0 off): beside writers a read of at most N rows runs in one step
     int32_t     small_read_rows = 512;
@@ -67,6 +70,9 @@ struct fnfl_config {
     // --fnfl-lookup N (0 off; -1 unset: FNFL_LOOKUP decides): lookup (n-gram) drafts when the last N tokens occurred
     // earlier in the context (fn/runtime/runtime.h set_lookup). Greedy outputs are bitwise the same.
     int32_t lookup = -1;
+    // --fnfl-symbolic-draft (also CHINOOK_SYMBOLIC_DRAFT=1; default off): bit-exact W<=7 CPU symbolic refactor
+    // drafter for mechanical code refactors (symbol rename, field rename, signature add/reorder).
+    bool symbolic_draft = false;
     // --fnfl-graph-copy-skip on|off (off): a prompt unit graph's copy nodes are not re-set on replay when their
     // parameters are unchanged (fn/model/graph_rec.h); bitwise the same
     bool graph_copy_skip = false;
@@ -97,6 +103,7 @@ struct fnfl_config {
     int32_t vision_host_slice = 1;   // VISH (--fnfl-vision-host-slice N): encoder blocks a host read step finishes
     int32_t vision_host_cpus = 0;    // VISH (--fnfl-vision-host-cpus N): cores to confine those threads to; 0 off
     bool    vision_host_f16 = false; // VISH (--fnfl-vision-host-weights f16): half-width weights, half the pinned MB
+    int32_t vision_host_cache_mb = 1024; // VISH (--fnfl-vision-host-cache-mb N): host-RAM embedding LRU cache (0 off)
     int32_t device_cap_mib = -1;  // ME1 (--fnfl-device-cap-mib): a ceiling on the device's whole use; -1 none
     // ME2 (--fnfl-expert-profile PATH, --fnfl-expert-profile-save PATH, --fnfl-expert-swap-overlap 0|1; expire at
     // ME2's disposition): the cache's boot ranking (a STRP file; empty: expert order), where it saves the learned
@@ -113,6 +120,7 @@ struct fnfl_config {
     // resident TP on two cards only; with more than one slot the KV pool is then n_ctx cells (each slot's context
     // stays at most the training context)
     std::string kv_format;
+    std::string cache_type_k; // optional -ctk hint (e.g. "q8_0", "q4_1") mapped when kv_format is empty on muse-glimmer
     // TTTS1 (--fnfl-split-layer K, 2 .. 47; 0: one box): the split across two boxes, resident TP on each. This server
     // is the leader, the front (layers 0 .. K - 1, the embeddings), connecting to its follower, `fnfl-drive stage`
     // (the back: layers K .. 47, the head and the draft), at split_addr:split_port (--fnfl-split-addr IP,
@@ -128,9 +136,22 @@ struct fnfl_config {
     // the split's follower then runs with --image-planes (X-HELLO's settings carry it). Empty: text only
     std::string                                      mmproj;
     // Chinook autoconfig & memory levers
-    bool spec_d_explicit = false; // true when --fnfl-spec-d was explicitly passed on CLI
-    bool host_embd       = false; // --fnfl-host-embd: keep untied token_embd in pinned host RAM (qwen35)
-    bool no_autoconfig   = false; // --fnfl-no-autoconfig (or CHINOOK_AUTOCONFIG=0): disable auto defaults/discovery
+    bool spec_d_explicit     = false; // true when --fnfl-spec-d was explicitly passed on CLI
+    int32_t spec_draft_n_max = -1;    // --spec-draft-n-max (resolved after architecture detection; -1 = unset)
+    bool adaptive_d_explicit = false; // true when --fnfl-adaptive-d was explicitly passed on CLI
+    bool n_parallel_auto     = false; // true when -np was auto (-1) and defaulted in server.cpp
+    bool deterministic       = false; // --fnfl-deterministic: GPU-only expert misses & lone joint router for exact temp=0 repeatability
+    int32_t route_norm_k     = 0;     // --fnfl-route-norm-k: "Watch Your Norms" Eq. 4 token_alpha over the top-N mass (0: off)
+    bool host_embd           = false; // --fnfl-host-embd: keep untied token_embd in pinned host RAM (qwen35)
+    bool no_autoconfig       = false; // --fnfl-no-autoconfig (or CHINOOK_AUTOCONFIG=0): disable auto defaults/discovery
+    bool qsa_cert            = false; // --fnfl-qsa-cert (or CHINOOK_QSA_CERT=1): SYM_INT8 certified exact QSA rejection
+    int32_t prompt_chunk_rows = 0;    // --fnfl-prompt-chunk (or CHINOOK_PROMPT_CHUNK): 0 default, else 512..8192 in 256s
+    // Context extension CLI overrides (qwen35; empty / <=0 falls back to CHINOOK_ROPE_* env vars then defaults)
+    std::string rope_scale;       // none|yarn|ntk|dca
+    float       rope_factor    = 0.0f;
+    int32_t     rope_orig_ctx  = 0;
+    int32_t     rope_dca_chunk = 0;
+    int32_t     rope_dca_local = -1;
 };
 
 // KV8 Amendment 1 (operator, 2026-10-22: q8 the serving default): the target KV's format from c alone (its kv_format
@@ -149,10 +170,24 @@ bool fnfl_kv_format(const fnfl_config & c, fnfl_kv_choice & out, std::string & e
 // the request lines' JSON. No model or device is touched.
 bool fnfl_settings(const fnfl_config & c, fn::settings::values & v, std::string & text, std::string & err);
 
+// Load-time GGUF LoRA adapter (--lora / --lora-scaled), merged into weights on CPU before device upload
+struct fnfl_lora_adapter {
+    std::string path;
+    float       scale = 1.0f;
+};
+
+// Plain tokenizer callbacks supplied by the shell for CPU-only symbolic speculation (no llama/ggml types here).
+struct fnfl_tokenizer_callbacks {
+    std::function<std::string(int32_t)> token_to_piece;
+    std::function<std::vector<int32_t>(const std::string &)> encode;
+};
+
 // the launch parameters the engine reads (the server's arguments, already parsed)
 struct fnfl_load_params {
     std::string model_path; // the first GGUF shard; the others are found by its split name
     std::string draft_path; // the MTP draft GGUF (required: speculation is the served path)
+    std::vector<fnfl_lora_adapter> lora_adapters; // optional GGUF LoRA adapters merged at load time
+    fnfl_tokenizer_callbacks tokenizer;           // optional tokenizer hooks for --fnfl-symbolic-draft
     int32_t n_ctx = 0;      // total context over all slots, 0 for the model's training context
     // slots: 1, or MU1's 2..4 on resident TP (no expert cache, no host KV), where n_ctx is the shared KV pool's cells
     // and every slot's logical context (a lone user has all of it); or MXMU1's 2 on one card with the host-backed KV,
@@ -162,11 +197,15 @@ struct fnfl_load_params {
     int32_t n_ubatch = 0;
     std::vector<int32_t> eog_ids; // the vocabulary's end-of-generation IDs (the tokenizer's is_eog set)
     fnfl_config config;
-    // TK1: the launch sampling until a request sets its own (the server's --temp, --top-k, --top-p, --min-p)
+    // TK1: the launch sampling until a request sets its own (the server's --temp, --top-k, --top-p, --min-p, penalties)
     float temperature = 1.0f;
     int32_t top_k = 20;
     float top_p = 0.95f;
     float min_p = 0.05f;
+    int32_t penalty_last_n = 64;
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
 };
 
 // a request's sampling and token budget (SV1), set before its prefill
@@ -176,6 +215,10 @@ struct fnfl_sampling {
     int32_t top_k = 20;
     float top_p = 0.95f;
     float min_p = 0.05f;
+    int32_t penalty_last_n = 64; // -1: the context (n_ctx); 0: off
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
     int32_t max_tokens = -1; // the request's n_predict; -1: unlimited, which becomes the context room
     int32_t n_ctx = 0;       // the shell's slot context (the room is n_ctx less the tokens the slot holds)
     bool ignore_eos = false; // VBENCH: end only at the budget; an end-of-generation token is returned (vLLM's)
@@ -185,6 +228,7 @@ struct fnfl_sampling {
     // closing sequence's next token, fed through the model like any generated token (fn/runtime/think_budget.h).
     // FBH1 A3: with the sequences and no budget the reasoning tokens are still counted (think_add), nothing forced
     int32_t reasoning_budget = -1;
+    bool reasoning_loop_detect = false; // detect stuck reasoning loops and force a clean close of thinking
     std::vector<int32_t> think_open, think_close;
     // C2: the other sequences the model's parser ends reasoning with (Qwen's <tool_call>): natural ends, never forced
     std::vector<std::vector<int32_t>> think_ends;
@@ -221,26 +265,29 @@ struct fnfl_model_meta {
     int64_t pool_cells = 0;
     int32_t pool_page_cells = 0;
     bool single_resident = false; // SR1/WP1: resolved after chinook_autoconfig (one card with experts resident)
+    bool adaptive_d      = false; // J12: resolved after chinook_autoconfig (explicit or auto-enabled on expert cache)
+    bool full_vocab_sampling = false; // Supports sampling without a top-k cap.
 };
 
-// one step's result: the 1-5 accepted tokens (SP2), and whether the slot's generation ended (an end-of-generation
-// token)
+// one step's result: up to 16 accepted tokens (1 anchor + up to 15 DFlash-2 proposals), and whether generation ended
 struct fnfl_step_result {
-    int32_t tokens[8] = {};
+    int32_t tokens[16] = {};
     int32_t n_tokens = 0;
     bool end = false;
     // J11-M (draft telemetry): step's draft proposals and accepted count (speculative steps; 0 otherwise).
     // lookup: true when proposals came from --fnfl-lookup n-gram match instead of the MTP draft head.
+    // symbolic: true when proposals came from --fnfl-symbolic-draft instead of lookup or MTP.
     int32_t d = 0;
     int32_t a = 0;
     bool lookup = false;
+    bool symbolic = false;
     // GLFL16 thinking budget: the reasoning tokens tokens[i] added to the request's count (think_add[i]; 0 when the
     // request named no reasoning sequences) and whether the budget forced it (bit i of think_forced: a token of the
     // message, of the forced close's lead, of the closing sequence or of the forced close's tail)
-    int32_t think_add[8] = {};
+    int32_t think_add[16] = {};
     uint32_t think_forced = 0;
     // IFR1 R3: the reasoning tokens tokens[i] added past the budget to finish a UTF-8 character (not counted in it)
-    int32_t think_extra[8] = {};
+    int32_t think_extra[16] = {};
 };
 
 // IFR1 R3: a token's entry in fnfl_sampling::think_utf8 from its bytes (as the shell renders it); 0 for whole UTF-8
@@ -467,6 +514,9 @@ void fnfl_trace_writers(uint64_t mask);
 struct fnfl_image;
 
 int32_t fnfl_image_token();
+int32_t fnfl_engine_image_token(const fnfl_engine * engine);
+const char * fnfl_engine_image_start_tag(const fnfl_engine * engine);
+const char * fnfl_engine_image_end_tag(const fnfl_engine * engine);
 
 // the request limits for untrusted images: encoded bytes, decoded pixels (checked from the header before any pixel is
 // decoded), the widest side, and images a request; JPEG and PNG only
@@ -490,6 +540,12 @@ fnfl_image * fnfl_image_prepare(const uint8_t *           data,
                                 const fnfl_image_limits & limits,
                                 fnfl_image_info &         info,
                                 std::string &             err);
+fnfl_image * fnfl_engine_image_prepare(const fnfl_engine *       engine,
+                                       const uint8_t *           data,
+                                       size_t                    n,
+                                       const fnfl_image_limits & limits,
+                                       fnfl_image_info &         info,
+                                       std::string &             err);
 void         fnfl_image_free(fnfl_image * image);
 
 // the engine reads images (a projector loaded with --mmproj)
@@ -540,3 +596,53 @@ int64_t     fnfl_state_bytes(fnfl_engine * engine, int32_t slot, std::string & e
 fnfl_status fnfl_state_dump(fnfl_engine * engine, int32_t slot, void * dst, int64_t bytes, std::string & err);
 fnfl_status fnfl_state_adopt(fnfl_engine * engine, int32_t slot, const void * src, int64_t bytes,
                              const int32_t * pfx, int64_t n_pfx, std::string & err);
+
+// 256-bit engine identity fingerprint (model content/metadata, LoRA adapters, build commit, backend/GPU arch,
+// and state geometry) stamped into FSB1 v2 blobs and used to scope same-host NVMe cartridges. Returns false
+// for split or non-FSB1 standalone engines.
+bool     fnfl_state_adoptable(fnfl_engine * engine, int32_t slot);
+bool     fnfl_state_fingerprint(fnfl_engine * engine, uint8_t out[32], uint64_t * out_u64 = nullptr);
+uint64_t fnfl_prompt_key(const int32_t * tokens, int64_t n_tokens);
+
+// Opt-in same-host persistent NVMe cartridge store for --fnfl-pc-dir (wraps fn/runtime/cartridge_store.h).
+// All file I/O runs with atomic temp-file writes, XXH64 verification, exclusive directory locking, and a
+// bounded async background writer so dumps do not stall request latency.
+struct fnfl_pc_store;
+
+struct fnfl_pc_store_stats {
+    int64_t  entries         = 0;
+    uint64_t used_bytes      = 0;
+    uint64_t quota_bytes     = 0;
+    int64_t  n_put           = 0;
+    int64_t  n_hit           = 0;
+    int64_t  n_miss          = 0;
+    int64_t  n_evicted       = 0;
+    int64_t  n_quarantined   = 0;
+    int64_t  n_tmp_removed   = 0;
+    int64_t  n_write_dropped = 0;
+    int64_t  n_write_errors  = 0;
+};
+
+fnfl_pc_store * fnfl_pc_store_open(const char * dir, uint64_t quota_bytes, uint64_t model_fp,
+                                   bool durable, std::string & err);
+void            fnfl_pc_store_close(fnfl_pc_store * store);
+// Cheap preflight before dumping a GPU blob when RAM cache won't retain it: checks quota, deduplicates
+// already-stored/in-flight/queued keys (touching LRU if already on disk), and enforces bounded queue limits.
+bool            fnfl_pc_store_would_accept(fnfl_pc_store * store, uint64_t prefix_hash, int64_t n_tokens,
+                                           int64_t blob_bytes, std::string & err);
+bool            fnfl_pc_store_put_async(fnfl_pc_store * store, uint64_t prefix_hash, int64_t n_tokens,
+                                        std::shared_ptr<const std::vector<uint8_t>> blob, std::string & err);
+// Find the deepest verified cartridge on disk strictly longer than min_n_tokens and at most max_n_tokens
+// (always a strict prefix < n_task_tokens matching task_tokens[0..n)), verify its header + XXH64 + engine_fp,
+// and adopt it into slot. Returns > 0 (adopted n_tokens) on hit, 0 on miss, or -1 if skipped (engine busy
+// or transient adopt refusal such as FNFL_NO_CONTEXT).
+int64_t         fnfl_pc_store_adopt_best(fnfl_pc_store * store, fnfl_engine * engine, int32_t slot,
+                                         const int32_t * task_tokens, int64_t n_task_tokens,
+                                         int64_t min_n_tokens, int64_t max_n_tokens,
+                                         int64_t & out_bytes, double & out_verify_ms,
+                                         double & out_adopt_ms, std::string & err);
+bool            fnfl_pc_store_stats_get(const fnfl_pc_store * store, fnfl_pc_store_stats & out);
+
+// Public CUDA-free header for the NemoChonk-Volta engine (used by fnfl-nemochonk-parity;
+// llama-server routes Mistral 5 Nano natively through fnfl_engine above).
+#include "nemochonk/nemochonk.h"

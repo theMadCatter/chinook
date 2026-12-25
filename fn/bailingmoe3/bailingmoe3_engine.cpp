@@ -13,7 +13,10 @@
 #include "fn/bailingmoe3/bailingmoe3_kernels.cuh"
 #include "fn/bailingmoe3/bailingmoe3_types.h"
 #include "fn/borrowed/gguf_meta.h"
+#include "fn/dflash2/dflash2.h"
 #include "fn/runtime/think_budget.h"
+#include "fn/runtime/ngram_lookup.h"
+#include "fn/runtime/sampling_host.h"
 
 #include <algorithm>
 #include <chrono>
@@ -28,14 +31,40 @@
 #include <thread>
 
 #include <cuda_runtime.h>
+#include "fn/kernels/common/arch_caps.h"
 
 namespace fn::bailingmoe3 {
 namespace {
 
 using clk = std::chrono::steady_clock;
 
+int32_t bailing_moe_blas_min(int device, int32_t n_expert) {
+    const char * en = std::getenv("FNFL_BM3_MOE_BLAS");
+    if (en != nullptr && en[0] != '\0') {
+        if (en[0] == '0') {
+            return 0;
+        }
+    } else if (!fn::arch_caps::has_fp16_matrix_cores(device) || n_expert > 128) {
+        return 0;
+    }
+    const char * mn = std::getenv("FNFL_BM3_MOE_BLAS_MIN");
+    if (mn != nullptr && mn[0] != '\0') {
+        const int v = std::atoi(mn);
+        return v > 0 ? v : 16;
+    }
+    return 16;
+}
+
 double ms_since(clk::time_point t0) {
     return std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+}
+
+int32_t env_switch(const char * name) {
+    const char * v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') {
+        return -1;
+    }
+    return std::atoi(v) != 0 ? 1 : 0;
 }
 
 // one host thread a card, so the two cards' P2P kernels are launched together
@@ -118,78 +147,6 @@ struct tp_pool {
     ~tp_pool() { shutdown(); }
 };
 
-struct prob_entry {
-    int32_t id;
-    float   p;
-};
-
-// the request's sampler over full (soft-capped) logits: greedy at temperature 0, else top-k, softmax, min-p, top-p
-int32_t sample_from_logits(const float * logits, int32_t V, const fnfl_sampling & s, std::mt19937_64 & rng) {
-    if (s.temperature <= 0.0f) {
-        int32_t best = 0;
-        float   bv   = logits[0];
-        for (int32_t i = 1; i < V; ++i) {
-            if (logits[i] > bv) {
-                bv   = logits[i];
-                best = i;
-            }
-        }
-        return best;
-    }
-    const int32_t           k = (s.top_k > 0 && s.top_k < V) ? s.top_k : std::min(V, 256);
-    std::vector<prob_entry> cand(static_cast<size_t>(V));
-    for (int32_t i = 0; i < V; ++i) {
-        cand[static_cast<size_t>(i)] = {i, logits[i]};
-    }
-    auto gt = [](const prob_entry & a, const prob_entry & b) { return a.p > b.p || (a.p == b.p && a.id < b.id); };
-    std::nth_element(cand.begin(), cand.begin() + (k - 1), cand.end(), gt);
-    cand.resize(static_cast<size_t>(k));
-    std::sort(cand.begin(), cand.end(), gt);
-    const float max_l = cand[0].p;
-    const float inv_t = 1.0f / s.temperature;
-    double      sum   = 0.0;
-    for (auto & e : cand) {
-        e.p = std::exp((e.p - max_l) * inv_t);
-        sum += e.p;
-    }
-    for (auto & e : cand) {
-        e.p = static_cast<float>(e.p / sum);
-    }
-    if (s.min_p > 0.0f && cand.size() > 1) {
-        const float thresh = cand[0].p * s.min_p;
-        size_t      keep   = 1;
-        while (keep < cand.size() && cand[keep].p >= thresh) {
-            ++keep;
-        }
-        cand.resize(keep);
-    }
-    if (s.top_p > 0.0f && s.top_p < 1.0f && cand.size() > 1) {
-        float  cum  = 0.0f;
-        size_t keep = 0;
-        while (keep < cand.size()) {
-            cum += cand[keep].p;
-            ++keep;
-            if (cum >= s.top_p) {
-                break;
-            }
-        }
-        cand.resize(std::max<size_t>(1, keep));
-    }
-    double rsum = 0.0;
-    for (const auto & e : cand) {
-        rsum += e.p;
-    }
-    std::uniform_real_distribution<double> dist(0.0, rsum);
-    double                                 u = dist(rng);
-    for (const auto & e : cand) {
-        u -= e.p;
-        if (u <= 0.0) {
-            return e.id;
-        }
-    }
-    return cand.back().id;
-}
-
 constexpr uint32_t k_blob_magic   = 0x53334d42u; // "BM3S"
 constexpr uint32_t k_blob_version = 1u;
 
@@ -225,6 +182,7 @@ struct engine::impl {
     int32_t               lookup_n  = 0;
     int32_t               look_max  = k_max_b - 1; // the longest lookup burst (FNFL_BM3_LOOKUP_MAX, 1..k_max_b - 1)
     bool                  look_full = false;       // the last lookup step accepted every draft
+    fn::dflash2::depth_policy adapt;               // adaptive base lookup depth in [1, spec_d] (off: spec_d)
     bool                  use_graph = true;
     std::vector<int32_t>  eog_ids;
     std::vector<card_ctx> cards;
@@ -234,6 +192,8 @@ struct engine::impl {
     // the slot
     fnfl_sampling        samp;
     std::mt19937_64      rng{0};
+    fn::runtime::host_sampler sampler;
+    fn::runtime::ngram_lookup lookup;
     fn::think::tracker   think;
     std::vector<int32_t> tokens;            // known history; its first pos tokens are in the state
     int32_t              pos        = 0;    // the state's tokens
@@ -303,8 +263,9 @@ struct engine::impl {
         a.conv_o = cc.conv_o;
         a.g      = cc.gbuf;
         a.beta   = cc.bbuf;
-        a.out    = cc.mix_o;
-        a.out_q8 = q8 ? cc.q8_o : nullptr;
+        a.out        = cc.mix_o;
+        a.out_q8     = q8 ? cc.q8_o : nullptr;
+        a.prefill_ws = spec ? nullptr : cc.kda_prefill_ws;
         return a;
     }
 
@@ -716,13 +677,49 @@ struct engine::impl {
                     ra.w_scale      = hp.w_scale;
                     ra.e0           = cc.exp_off;
                     ra.e_n          = cc.exp_n;
-                    kern::moe_route(cc.rlogits, T, ra, k_moe_tb, mt, cc.sel_e, cc.sel_w, cc.tiles, cc.tiles_n, st);
-                    kern::moe_gate_up(lw.exp_gu, cc.tiles, cc.tiles_n, mt, k_moe_tb, cc.q8_m, D / 32, cc.moe_hq,
-                                      cc.moe_gf, hp.clamp_exp[il], grid, st);
-                    kern::moe_down_run(lw.exp_down, cc.tiles, cc.tiles_n, mt, k_moe_tb, cc.moe_hq, cc.sel_w, cc.moe_y,
-                                       grid, st);
-                    if (lw.sh_on) {
-                        swiglu_ffn(lw.sh_gate, lw.sh_up, lw.sh_down, lw.n_ff_sh, hp.clamp_shexp[il]);
+                    const int32_t blas_min     = bailing_moe_blas_min(cc.device, hp.n_expert);
+                    const bool    use_moe_blas = blas_min > 0 && T >= 64 && cc.ev_route != nullptr;
+                    if (use_moe_blas) {
+                        kern::moe_route_grouped(cc.rlogits, T, ra, k_moe_tb, mt, blas_min, cc.sel_e, cc.sel_w,
+                                                cc.tiles, cc.tiles_n, cc.moe_exp_cnt, cc.moe_exp_off, cc.moe_grp_tok,
+                                                cc.moe_grp_slot, st);
+                        (void) cudaMemcpyAsync(cc.h_moe_cnt, cc.moe_exp_cnt,
+                                               static_cast<size_t>(cc.exp_n + 1) * sizeof(int32_t),
+                                               cudaMemcpyDeviceToHost, cst);
+                        (void) cudaMemcpyAsync(cc.h_moe_off, cc.moe_exp_off,
+                                               static_cast<size_t>(cc.exp_n) * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                               cst);
+                        (void) cudaEventRecord(static_cast<cudaEvent_t>(cc.ev_route), cst);
+                        if (lw.sh_on) {
+                            swiglu_ffn(lw.sh_gate, lw.sh_up, lw.sh_down, lw.n_ff_sh, hp.clamp_shexp[il]);
+                        }
+                        (void) cudaEventSynchronize(static_cast<cudaEvent_t>(cc.ev_route));
+                        const int32_t cold_tiles = cc.h_moe_cnt[cc.exp_n];
+                        if (cold_tiles > 0) {
+                            kern::moe_gate_up(lw.exp_gu, cc.tiles, cc.tiles_n, cold_tiles, k_moe_tb, cc.q8_m, D / 32,
+                                              cc.moe_hq, cc.moe_gf, hp.clamp_exp[il], grid, st);
+                            kern::moe_down_run(lw.exp_down, cc.tiles, cc.tiles_n, cold_tiles, k_moe_tb, cc.moe_hq,
+                                               cc.sel_w, cc.moe_y, grid, st);
+                        }
+                        for (int32_t el = 0; el < cc.exp_n; ++el) {
+                            const int32_t cnt = cc.h_moe_cnt[el];
+                            if (cnt >= blas_min) {
+                                const int32_t off = cc.h_moe_off[el];
+                                kern::moe_prefill_expert_blas(cc.blas, lw.exp_gu, lw.exp_down, el, cnt, cc.xm,
+                                                              cc.moe_grp_tok + off, cc.moe_grp_slot + off, cc.sel_w,
+                                                              hp.clamp_exp[il], cc.moe_y, cc.w_f16, cc.a_f16,
+                                                              cc.a_scale, cc.gu, cc.xn, grid, st);
+                            }
+                        }
+                    } else {
+                        kern::moe_route(cc.rlogits, T, ra, k_moe_tb, mt, cc.sel_e, cc.sel_w, cc.tiles, cc.tiles_n, st);
+                        kern::moe_gate_up(lw.exp_gu, cc.tiles, cc.tiles_n, mt, k_moe_tb, cc.q8_m, D / 32, cc.moe_hq,
+                                          cc.moe_gf, hp.clamp_exp[il], grid, st);
+                        kern::moe_down_run(lw.exp_down, cc.tiles, cc.tiles_n, mt, k_moe_tb, cc.moe_hq, cc.sel_w,
+                                           cc.moe_y, grid, st);
+                        if (lw.sh_on) {
+                            swiglu_ffn(lw.sh_gate, lw.sh_up, lw.sh_down, lw.n_ff_sh, hp.clamp_shexp[il]);
+                        }
                     }
                 }
                 {
@@ -851,6 +848,9 @@ struct engine::impl {
         bootstrap = false;
         tokens.assign(full.begin(), full.begin() + from);
         look_full = false;
+        if (from == 0) {
+            adapt.reset();
+        }
         return FNFL_OK;
     }
 
@@ -864,17 +864,30 @@ struct engine::impl {
         }
     }
 
-    void finish_prefill() {
-        if (samp.temperature <= 0.0f) {
+    bool finish_prefill() {
+        sampler.reset();
+        lookup.reset();
+        if (samp.max_tokens == 0) {
+            pending = -1;
+            bootstrap = false;
+            budget = 0;
+            return true;
+        }
+        if (samp.temperature <= 0.0f && !fn::runtime::host_penalties_active(samp)) {
             pending = cards[0].h_argmax_id[0];
         } else {
             std::vector<float> lg;
             gather_logits_row(0, lg);
-            pending = sample_from_logits(lg.data(), hp.n_vocab, samp, rng);
+            pending = sampler.sample(lg.data(), hp.n_vocab, samp, rng, tokens);
+            if (pending < 0) {
+                last_err = "bailingmoe3: no finite candidate";
+                return false;
+            }
         }
         bootstrap          = true;
         const int32_t room = n_ctx - pos;
         budget             = samp.max_tokens >= 0 ? std::min(samp.max_tokens, room) : room;
+        return true;
     }
 
     void reset_state() {
@@ -885,6 +898,7 @@ struct engine::impl {
         bootstrap  = false;
         budget     = 0;
         look_full  = false;
+        adapt.reset();
         ckpt_valid = false;
         rj         = read_state{};
     }
@@ -912,44 +926,27 @@ struct engine::impl {
                      static_cast<double>(st_tokens) / s, static_cast<long long>(st_look_acc),
                      static_cast<long long>(st_look_prop), static_cast<long long>(st_look_long),
                      static_cast<long long>(st_look_long_acc), pr_gpu_ms / s, pr_host_ms / s);
+        if (adapt.on) {
+            int64_t n = 0, sum = 0;
+            char    hist[192] = {};
+            int     off       = 0;
+            for (int32_t j = 1; j < fn::dflash2::depth_policy::k_n; ++j) {
+                n += adapt.hist[j];
+                sum += adapt.hist[j] * j;
+                if (adapt.hist[j] > 0 && off < static_cast<int>(sizeof(hist)) - 24) {
+                    off += std::snprintf(hist + off, sizeof(hist) - static_cast<size_t>(off), " d%d=%lld", j,
+                                         static_cast<long long>(adapt.hist[j]));
+                }
+            }
+            std::fprintf(stderr,
+                         "FNFL bailingmoe3 PROFILE: adaptive d [%d..%d]: avg d=%.2f over %lld lookup steps (%s ) | now "
+                         "d=%d | up=%lld down=%lld\n",
+                         adapt.lo, adapt.hi, n > 0 ? static_cast<double>(sum) / static_cast<double>(n) : 0.0,
+                         static_cast<long long>(n), off > 0 ? hist : " -", adapt.d, static_cast<long long>(adapt.ups),
+                         static_cast<long long>(adapt.downs));
+        }
     }
 
-    // the n-gram lookup drafter (--fnfl-lookup N): the latest earlier match of the last N tokens; ctx: how many tokens
-    // before the match also agree (up to k_lookup_ctx_max), the evidence for a long burst
-    static constexpr int32_t k_lookup_ctx_max = 32;
-    int32_t try_lookup(int32_t cur, int32_t max_d, int32_t * out, int32_t * ctx) const {
-        *ctx = 0;
-        if (lookup_n <= 0 || max_d <= 0) {
-            return 0;
-        }
-        const int32_t len  = static_cast<int32_t>(tokens.size());
-        const int32_t tail = lookup_n - 1;
-        if (len < lookup_n) {
-            return 0;
-        }
-        for (int32_t i = len - lookup_n; i >= 0; --i) {
-            bool m = tokens[static_cast<size_t>(i + tail)] == cur;
-            for (int32_t j = 0; m && j < tail; ++j) {
-                m = tokens[static_cast<size_t>(i + j)] == tokens[static_cast<size_t>(len - tail + j)];
-            }
-            if (m) {
-                int32_t got = 0;
-                for (int32_t k = 0; k < max_d && i + lookup_n + k < len; ++k) {
-                    out[got++] = tokens[static_cast<size_t>(i + lookup_n + k)];
-                }
-                if (got > 0) {
-                    int32_t c = 0;
-                    while (c < k_lookup_ctx_max && i - 1 - c >= 0 &&
-                           tokens[static_cast<size_t>(i - 1 - c)] == tokens[static_cast<size_t>(len - tail - 1 - c)]) {
-                        ++c;
-                    }
-                    *ctx = c;
-                    return got;
-                }
-            }
-        }
-        return 0;
-    }
 };
 
 engine::engine() : p_(std::make_unique<impl>()) {}
@@ -993,10 +990,20 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
     impl & p   = *p_;
     p.n_cards  = n_cards;
-    p.spec_d   = std::max(1, std::min(k_max_b - 1, params.config.spec_d));
-    p.lookup_n = params.config.lookup > 0 ? params.config.lookup : 0;
+    p.spec_d   = std::max(0, std::min(k_max_b - 1, params.config.spec_d));
+    p.lookup_n = params.config.lookup;
+    if (p.lookup_n < 0) {
+        const char * fl = env("FNFL_LOOKUP");
+        p.lookup_n      = fl != nullptr ? std::max(0, std::atoi(fl)) : 0;
+    }
     if (const char * lm = env("FNFL_BM3_LOOKUP_MAX")) {
         p.look_max = std::max(1, std::min(k_max_b - 1, std::atoi(lm)));
+    }
+    {
+        const int32_t env_ad = env_switch("FNFL_BM3_ADAPTIVE_D");
+        if (p.lookup_n > 0 && p.spec_d > 1 && (env_ad == 1 || (env_ad < 0 && params.config.adaptive_d))) {
+            p.adapt.arm(1, p.spec_d, p.spec_d);
+        }
     }
     p.eog_ids = params.eog_ids;
     for (int32_t e : params.config.test_eog) {
@@ -1013,8 +1020,12 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
     p.samp.temperature = params.temperature;
     p.samp.top_k       = params.top_k;
-    p.samp.top_p       = params.top_p;
-    p.samp.min_p       = params.min_p;
+    p.samp.top_p           = params.top_p;
+    p.samp.min_p           = params.min_p;
+    p.samp.penalty_last_n  = params.penalty_last_n;
+    p.samp.penalty_repeat  = params.penalty_repeat;
+    p.samp.penalty_freq    = params.penalty_freq;
+    p.samp.penalty_present = params.penalty_present;
 
     if (!load_weights(params.model_path, n_cards, devices, params.n_ctx, p.hp, p.cards, p.lr, err)) {
         for (auto & c : p.cards) {
@@ -1069,13 +1080,16 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     std::fprintf(stderr,
                  "FNFL bailingmoe3: loaded %dL (D=%d, %d KDA + %d MLA, %d dense lead, %d x top-%d experts in %d/%d "
                  "groups, scale %.2f, %d mixed gate/up layers, %d merged in-projs, NextN skipped %d) on %d GPU(s) in "
-                 "%.2f s | ctx %d | weights %.2f GiB/card | free %.2f%s GiB | lookup=%d (bursts <= %d) graphs=%s\n",
+                 "%.2f s | ctx %d | weights %.2f GiB/card | free %.2f%s GiB | lookup=%d (bursts <= %d%s) graphs=%s\n",
                  p.hp.n_layer, p.hp.n_embd, p.lr.n_kda, p.lr.n_mla, p.hp.n_dense_lead, p.hp.n_expert,
                  p.hp.n_expert_used, p.hp.n_group_used, p.hp.n_group, static_cast<double>(p.hp.w_scale), n_mixed,
                  n_merged, p.lr.nextn_skipped, n_cards, ms_since(t0) / 1000.0, p.n_ctx,
                  static_cast<double>(p.cards[0].weight_bytes) / gib, static_cast<double>(free0) / gib,
                  n_cards == 2 ? (" / " + std::to_string(static_cast<double>(free1) / gib).substr(0, 4)).c_str() : "",
-                 p.lookup_n, p.look_max, p.use_graph ? "on" : "off");
+                 p.lookup_n, p.look_max,
+                 p.adapt.on ? (", adaptive [" + std::to_string(p.adapt.lo) + ".." + std::to_string(p.adapt.hi) + "]").c_str()
+                            : "",
+                 p.use_graph ? "on" : "off");
     return true;
 }
 
@@ -1084,8 +1098,12 @@ fnfl_status engine::set_sampling(int32_t slot, const fnfl_sampling & params, std
         err = "bailingmoe3: only slot 0";
         return FNFL_BAD_REQUEST;
     }
+    if (!fn::runtime::host_penalties_check(params, err)) {
+        return FNFL_BAD_REQUEST;
+    }
     fn::think::config tc;
     tc.budget        = params.reasoning_budget;
+    tc.loop_detect   = params.reasoning_loop_detect;
     tc.open          = params.think_open;
     tc.close         = params.think_close;
     tc.ends          = params.think_ends;
@@ -1120,7 +1138,7 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
     bool                 no_ctx = false;
     const fnfl_status    st     = p.plan_prefill(tokens, n_tokens, n_reuse, full, from, no_ctx);
     if (st != FNFL_OK) {
-        return st;
+        return no_ctx ? FNFL_NO_CONTEXT : st;
     }
     const int32_t total = static_cast<int32_t>(full.size());
     int32_t       done  = from;
@@ -1131,12 +1149,12 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
         done += T;
         if (!last && progress != nullptr && !progress(user, from, done, total)) {
             if (n_processed != nullptr) {
-                *n_processed = done;
+                *n_processed = done - from;
             }
             return FNFL_CANCELLED;
         }
     }
-    p.finish_prefill();
+    if (!p.finish_prefill()) return FNFL_ERROR;
     if (n_processed != nullptr) {
         *n_processed = total - from;
     }
@@ -1153,11 +1171,11 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         p.last_err = "bailingmoe3: invalid slot";
         return FNFL_BAD_REQUEST;
     }
-    if (p.pending < 0) {
+    if (p.pending < 0 && p.samp.max_tokens != 0) {
         p.last_err = "bailingmoe3: step without a prefill";
         return FNFL_BAD_REQUEST;
     }
-    if (p.budget <= 0 || p.pos >= p.n_ctx - 1) {
+    if (p.budget <= 0 || (!p.bootstrap && p.pos >= p.n_ctx - 1)) {
         result.end = true;
         p.print_profile();
         return FNFL_OK;
@@ -1185,7 +1203,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
 
     const auto    t0              = clk::now();
     const int32_t room            = std::min(p.budget - 1, p.n_ctx - 1 - p.pos);
-    const int32_t max_d           = std::min(p.spec_d, room);
+    const int32_t max_d           = std::min(p.adapt.depth(p.spec_d), room);
     int32_t       drafts[k_max_b] = {};
     int32_t       n_draft         = 0;
     if (max_d > 0 && p.lookup_n > 0) {
@@ -1193,7 +1211,8 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         // the match agree, or the last lookup step took all its drafts
         constexpr int32_t k_lookup_long_ctx = 8;
         int32_t           ctx               = 0;
-        n_draft = p.try_lookup(p.pending, std::max(max_d, std::min(p.look_max, room)), drafts, &ctx);
+        n_draft = p.lookup.propose(p.tokens, p.lookup_n, std::max(max_d, std::min(p.look_max, room)),
+                                   drafts, &p.pending, &ctx);
         if (n_draft > max_d && !(p.look_full || ctx >= k_lookup_long_ctx)) {
             n_draft = max_d;
         }
@@ -1209,17 +1228,22 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     p.run_step(batch, B, final_ids);
     const auto t1 = clk::now();
 
-    // verification: greedy (the exchanged argmax) or sampled from the target's rows
+    // verification: greedy (the exchanged argmax) or sampled / penalized from the target's rows
+    const bool         host_pen = fn::runtime::host_penalties_active(p.samp);
     int32_t            accepted = 0;
     int32_t            bonus    = -1;
     std::vector<float> row;
     for (int32_t j = 0; j < n_draft; ++j) {
         int32_t t;
-        if (p.samp.temperature <= 0.0f) {
+        if (p.samp.temperature <= 0.0f && !host_pen) {
             t = final_ids[j];
         } else {
             p.gather_logits_row(j, row);
-            t = sample_from_logits(row.data(), p.hp.n_vocab, p.samp, p.rng);
+            t = p.sampler.sample(row.data(), p.hp.n_vocab, p.samp, p.rng, p.tokens, batch, j + 1);
+            if (t < 0) {
+                p.last_err = "bailingmoe3: no finite candidate";
+                return FNFL_ERROR;
+            }
         }
         if (t != drafts[j]) {
             bonus = t;
@@ -1228,14 +1252,19 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         ++accepted;
     }
     if (bonus < 0) {
-        if (p.samp.temperature <= 0.0f) {
+        if (p.samp.temperature <= 0.0f && !host_pen) {
             bonus = final_ids[n_draft];
         } else {
             p.gather_logits_row(n_draft, row);
-            bonus = sample_from_logits(row.data(), p.hp.n_vocab, p.samp, p.rng);
+            bonus = p.sampler.sample(row.data(), p.hp.n_vocab, p.samp, p.rng, p.tokens, batch, n_draft + 1);
+            if (bonus < 0) {
+                p.last_err = "bailingmoe3: no finite candidate";
+                return FNFL_ERROR;
+            }
         }
     }
 
+    const int32_t verified = accepted;
     int32_t out[k_max_b];
     int32_t n_out = 0;
     for (int32_t j = 0; j < accepted; ++j) {
@@ -1301,6 +1330,7 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
 
     p.st_steps += 1;
     p.st_tokens += n_out;
+    const double step_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     if (n_draft > 0) {
         p.st_look_prop += n_draft;
         p.st_look_acc += accepted;
@@ -1308,9 +1338,10 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
             p.st_look_long += 1;
             p.st_look_long_acc += accepted;
         }
+        p.adapt.observe(n_draft, verified, step_ms);
     }
     p.look_full = used_lookup && accepted == n_draft;
-    p.pr_gpu_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    p.pr_gpu_ms += step_ms;
     p.pr_host_ms += ms_since(t1);
     if (result.end) {
         p.print_profile();
@@ -1348,8 +1379,8 @@ fnfl_status engine::slot_tokens(int32_t slot, std::vector<int32_t> & tokens, int
     if (slot != 0) {
         return FNFL_BAD_REQUEST;
     }
-    tokens.assign(p_->tokens.begin(),
-                  p_->tokens.begin() + std::min<size_t>(p_->tokens.size(), static_cast<size_t>(p_->pos)));
+    // Truncate retains the full prefix even when prefill must replay part of it.
+    tokens = p_->tokens;
     pending = p_->pending;
     return FNFL_OK;
 }
@@ -1427,8 +1458,8 @@ fnfl_read_status engine::read_step(int32_t slot, int32_t n_groups) {
     if (!last) {
         return FNFL_READ_CHUNK_DONE;
     }
-    p.finish_prefill();
-    p.rj.active    = false;
+    p.rj.active = false;
+    if (!p.finish_prefill()) return FNFL_READ_ERROR;
     const double s = ms_since(p.rj.t0) / 1000.0;
     std::fprintf(stderr, "FNFL bailingmoe3 read: %d tokens (%d kept, %d read) in %.3f s (%.1f tok/s)\n", p.rj.total,
                  p.rj.from, p.rj.total - p.rj.from, s, (p.rj.total - p.rj.from) / std::max(s, 1e-6));
@@ -1541,7 +1572,7 @@ fnfl_status engine::state_load(int32_t slot, const void * src, int64_t bytes, co
     std::memcpy(&h, src, sizeof(h));
     if (h.magic != k_blob_magic || h.version != k_blob_version || h.n_cards != p.n_cards || h.n_layer != p.hp.n_layer ||
         h.n_mla != p.lr.n_mla || h.n_kda != p.lr.n_kda || h.n_h != p.cards[0].n_h || h.n_embd != p.hp.n_embd ||
-        h.pos <= 0 || h.pos >= p.n_ctx || static_cast<int64_t>(h.pos) != n_pfx) {
+        h.pos <= 0 || h.pos > p.n_ctx || static_cast<int64_t>(h.pos) != n_pfx) {
         err = "bailingmoe3: state adopt: the blob is not this engine's state of these tokens";
         return FNFL_BAD_REQUEST;
     }
@@ -1594,6 +1625,7 @@ fnfl_status engine::state_load(int32_t slot, const void * src, int64_t bytes, co
     p.pending    = -1;
     p.bootstrap  = false;
     p.ckpt_valid = false;
+    p.adapt.reset();
     return FNFL_OK;
 }
 
@@ -1603,6 +1635,21 @@ bool engine::pool(fnfl_pool_report & out) const {
     out.capacity_cells = p_->n_ctx;
     out.mapped[0]      = p_->pos;
     return true;
+}
+
+void register_engine() {
+    fn::engine_descriptor desc;
+    desc.arch_names       = {"bailingmoe3"};
+    desc.err_prefix       = "bailingmoe3";
+    desc.display_name     = "BailingMoE3";
+    desc.plan_name        = "bailingmoe3";
+    desc.draft            = fn::draft_kind::none;
+    desc.single_slot_only = true;
+    desc.supports_lora    = false;
+    desc.supports_lookup  = true;
+    desc.has_spec_draft   = [](const fnfl_load_params &) { return true; };
+    desc.create           = []() { return std::make_unique<engine>(); };
+    fn::register_engine(std::move(desc));
 }
 
 } // namespace fn::bailingmoe3

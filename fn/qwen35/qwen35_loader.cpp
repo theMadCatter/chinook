@@ -1,18 +1,23 @@
 // Dynamic multi-shard GGUF loader for Qwen3.5 / Qwen3.8 dense-hybrid models (TP=1 and TP=2).
 
 #include "fn/qwen35/qwen35_types.h"
+#include "fn/qwen35/qwen35_kernels.cuh"
 #include "fn/borrowed/gguf_tensors.h"
+#include "fn/borrowed/lora_merge.h"
 #include "fn/kernels/experts/grids.h"
 
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <fstream>
+#include <functional>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -44,17 +49,19 @@ struct tensor_loc {
     int32_t          shard = 0;
     fnfl_gguf_tensor info;
     qfmt             fmt   = qfmt::unknown;
+    std::string      dst_type_name; // resident type name (equals info.type_name unless promoted for LoRA merge)
 };
 
 constexpr size_t align256(size_t n) {
     return (n + 255u) & ~size_t(255u);
 }
 
-// A planned copy from a mapped shard into a card's contiguous weight slab
+// A planned copy from a mapped shard (or streaming LoRA merge producer) into a card's contiguous weight slab
 struct copy_op {
     const uint8_t * src   = nullptr;
     size_t          dst   = 0;
     size_t          bytes = 0;
+    std::function<bool(uint8_t * out, size_t bytes, std::string & err)> fill;
 };
 
 struct slab_builder {
@@ -66,7 +73,7 @@ struct slab_builder {
     size_t add_raw(const uint8_t * src, size_t bytes) {
         const size_t off = align256(cursor);
         cursor = off + bytes;
-        ops.push_back({src, off, bytes});
+        ops.push_back({src, off, bytes, nullptr});
         return off;
     }
 
@@ -75,31 +82,67 @@ struct slab_builder {
         const size_t sz  = buf.size();
         cursor = off + sz;
         staged.push_back(std::move(buf));
-        ops.push_back({staged.back().data(), off, sz});
+        ops.push_back({staged.back().data(), off, sz, nullptr});
+        return off;
+    }
+
+    size_t add_fill(size_t bytes, std::function<bool(uint8_t *, size_t, std::string &)> fn) {
+        const size_t off = align256(cursor);
+        cursor = off + bytes;
+        ops.push_back({nullptr, off, bytes, std::move(fn)});
         return off;
     }
 };
 
 // Slice a 2D tensor [cols, rows] along rows using contiguous [row0, row0 + n_rows)
 qmat plan_row_slice(slab_builder & sb, const tensor_loc & tl, const uint8_t * shard_base,
-                    int32_t row0, int32_t n_rows, size_t & out_off) {
-    const int32_t cols = static_cast<int32_t>(tl.info.ne[0]);
-    const int64_t rb   = qfmt_row_bytes(tl.fmt, cols);
-    const uint8_t * p  = shard_base + tl.info.offset + static_cast<size_t>(row0) * rb;
-    out_off = sb.add_raw(p, static_cast<size_t>(n_rows) * rb);
+                    int32_t row0, int32_t n_rows, size_t & out_off, fnfl_lora_set * loras = nullptr) {
+    const int32_t cols  = static_cast<int32_t>(tl.info.ne[0]);
+    const int64_t rb    = qfmt_row_bytes(tl.fmt, cols);
+    const size_t  bytes = static_cast<size_t>(n_rows) * static_cast<size_t>(rb);
+    if (loras != nullptr && loras->has_target(tl.info.name)) {
+        const uint8_t * src_base = shard_base + tl.info.offset;
+        const std::string tname  = tl.info.name;
+        const std::string stype  = tl.info.type_name;
+        const std::string dtype  = tl.dst_type_name;
+        const int64_t     ne0    = tl.info.ne[0];
+        const int64_t     ne1    = tl.info.ne[1];
+        out_off = sb.add_fill(bytes, [=](uint8_t * out, size_t n, std::string & err) {
+            return loras->merge_2d_slice(tname, src_base, stype, dtype, ne0, ne1, {{row0, n_rows}}, {{0, cols}}, out, n, err);
+        });
+        loras->mark_consumed(tl.info.name);
+        return {nullptr, tl.fmt, n_rows, cols, static_cast<int32_t>(rb)};
+    }
+    const uint8_t * p = shard_base + tl.info.offset + static_cast<size_t>(row0) * rb;
+    out_off = sb.add_raw(p, bytes);
     return {nullptr, tl.fmt, n_rows, cols, static_cast<int32_t>(rb)};
 }
 
 // Slice a 2D tensor [cols, rows] along cols (row-parallel) taking byte segments [(c0, cn), ...] per row
 qmat plan_col_stripes(slab_builder & sb, const tensor_loc & tl, const uint8_t * shard_base,
-                      const std::vector<std::pair<int32_t, int32_t>> & col_ranges, size_t & out_off) {
+                      const std::vector<std::pair<int32_t, int32_t>> & col_ranges, size_t & out_off,
+                      fnfl_lora_set * loras = nullptr) {
     const int32_t total_cols = static_cast<int32_t>(tl.info.ne[0]);
     const int32_t rows       = static_cast<int32_t>(tl.info.ne[1]);
-    const int64_t src_rb     = qfmt_row_bytes(tl.fmt, total_cols);
     int32_t dst_cols = 0;
     for (auto [c0, cn] : col_ranges) dst_cols += cn;
     const int64_t dst_rb = qfmt_row_bytes(tl.fmt, dst_cols);
+    if (loras != nullptr && loras->has_target(tl.info.name)) {
+        const uint8_t * src_base = shard_base + tl.info.offset;
+        const std::string tname  = tl.info.name;
+        const std::string stype  = tl.info.type_name;
+        const std::string dtype  = tl.dst_type_name;
+        const int64_t     ne0    = tl.info.ne[0];
+        const int64_t     ne1    = tl.info.ne[1];
+        const size_t      bytes  = static_cast<size_t>(rows) * static_cast<size_t>(dst_rb);
+        out_off = sb.add_fill(bytes, [=](uint8_t * out, size_t n, std::string & err) {
+            return loras->merge_2d_slice(tname, src_base, stype, dtype, ne0, ne1, {{0, rows}}, col_ranges, out, n, err);
+        });
+        loras->mark_consumed(tl.info.name);
+        return {nullptr, tl.fmt, rows, dst_cols, static_cast<int32_t>(dst_rb)};
+    }
 
+    const int64_t src_rb = qfmt_row_bytes(tl.fmt, total_cols);
     std::vector<uint8_t> buf(static_cast<size_t>(rows) * dst_rb);
     const uint8_t * src_base = shard_base + tl.info.offset;
     for (int32_t r = 0; r < rows; ++r) {
@@ -119,11 +162,26 @@ qmat plan_col_stripes(slab_builder & sb, const tensor_loc & tl, const uint8_t * 
 
 // Slice a 2D tensor [cols, rows] along rows taking multiple row ranges [(r0, rn), ...]
 qmat plan_row_stripes(slab_builder & sb, const tensor_loc & tl, const uint8_t * shard_base,
-                      const std::vector<std::pair<int32_t, int32_t>> & row_ranges, size_t & out_off) {
+                      const std::vector<std::pair<int32_t, int32_t>> & row_ranges, size_t & out_off,
+                      fnfl_lora_set * loras = nullptr) {
     const int32_t cols = static_cast<int32_t>(tl.info.ne[0]);
     const int64_t rb   = qfmt_row_bytes(tl.fmt, cols);
     int32_t dst_rows = 0;
     for (auto [r0, rn] : row_ranges) dst_rows += rn;
+    if (loras != nullptr && loras->has_target(tl.info.name)) {
+        const uint8_t * src_base = shard_base + tl.info.offset;
+        const std::string tname  = tl.info.name;
+        const std::string stype  = tl.info.type_name;
+        const std::string dtype  = tl.dst_type_name;
+        const int64_t     ne0    = tl.info.ne[0];
+        const int64_t     ne1    = tl.info.ne[1];
+        const size_t      bytes  = static_cast<size_t>(dst_rows) * static_cast<size_t>(rb);
+        out_off = sb.add_fill(bytes, [=](uint8_t * out, size_t n, std::string & err) {
+            return loras->merge_2d_slice(tname, src_base, stype, dtype, ne0, ne1, row_ranges, {{0, cols}}, out, n, err);
+        });
+        loras->mark_consumed(tl.info.name);
+        return {nullptr, tl.fmt, dst_rows, cols, static_cast<int32_t>(rb)};
+    }
 
     std::vector<uint8_t> buf(static_cast<size_t>(dst_rows) * rb);
     const uint8_t * src_base = shard_base + tl.info.offset;
@@ -272,6 +330,7 @@ void free_card(card_ctx & c) {
     dfree(c.attn_part);
     dfree(c.gdn_prefill_ws);
     dfree(c.d_tokens);
+    dfree(c.d_prefill_tok);
     dfree(c.d_pos);
     dfree(c.d_mtp_pos);
     dfree(c.d_n_accept);
@@ -296,13 +355,16 @@ bool load_weights(const std::string & model_path,
                   int32_t n_cards,
                   const int32_t * devices,
                   int32_t n_ctx,
+                  bool load_mtp,
                   bool host_embd_req,
                   hparams & hp,
                   host_embd_table & host_embd,
                   std::vector<card_ctx> & cards,
                   uint64_t & total_params,
                   uint64_t & total_file_bytes,
-                  std::string & err) {
+                  std::string & err,
+                  const kern::attn_cli_overrides * attn_cli,
+                  const std::vector<fnfl_lora_adapter> * lora_adapters) {
     if (n_cards != 1 && n_cards != 2) {
         err = "qwen35: only 1 or 2 cards supported";
         return false;
@@ -444,12 +506,73 @@ bool load_weights(const std::string & model_path,
                 err = "qwen35: unsupported quant type '" + t.type_name + "' on tensor " + t.name;
                 return false;
             }
+            if (t.offset > shards[s].size || t.bytes > shards[s].size - t.offset) {
+                err = "qwen35: tensor '" + t.name + "' exceeds shard size in " + shard_paths[s];
+                return false;
+            }
             uint64_t nel = 1;
             for (int d = 0; d < 4; ++d) nel *= static_cast<uint64_t>(std::max<int64_t>(1, t.ne[d]));
             total_params += nel;
-            tmap[t.name] = {static_cast<int32_t>(s), t, f};
+            tmap[t.name] = {static_cast<int32_t>(s), t, f, t.type_name};
         }
     }
+
+    // Check if MTP block blk.<n_layer> is actually present
+    const std::string mtp_eh_name = "blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight";
+    const bool file_mtp = (hp.n_nextn > 0) && (tmap.find(mtp_eh_name) != tmap.end());
+    if (!file_mtp) hp.n_nextn = 0;
+    const bool has_mtp = load_mtp && file_mtp;
+
+    // Optional load-time LoRA adapters (validated eagerly before any GPU allocation; merged streaming per slice)
+    fnfl_lora_set loras;
+    timespec lora_ts0{};
+    clock_gettime(CLOCK_MONOTONIC, &lora_ts0);
+    if (lora_adapters != nullptr && !lora_adapters->empty()) {
+        if (!loras.open(*lora_adapters, "qwen35", err)) {
+            return false;
+        }
+        const int64_t conv_dim = 2 * static_cast<int64_t>(hp.ssm_n_group) * hp.ssm_d_state + hp.ssm_d_inner;
+        for (int32_t il = 0; il <= hp.n_layer; ++il) {
+            const std::string pfx = "blk." + std::to_string(il) + ".";
+            if (!loras.split_target_rows(pfx + "attn_qkv_gate.weight", pfx + "attn_qkv.weight", conv_dim,
+                                         pfx + "attn_gate.weight", hp.ssm_d_inner, err) ||
+                !loras.split_target_rows(pfx + "ssm_beta_alpha.weight", pfx + "ssm_beta.weight", hp.ssm_dt_rank,
+                                         pfx + "ssm_alpha.weight", hp.ssm_dt_rank, err)) {
+                return false;
+            }
+        }
+        const std::string mtp_pfx = "blk." + std::to_string(hp.n_layer) + ".";
+        for (const std::string & tname : loras.target_names()) {
+            if (!has_mtp && tname.rfind(mtp_pfx, 0) == 0) {
+                err = "qwen35: LoRA targets MTP draft tensor '" + tname + "' while MTP drafting is disabled";
+                return false;
+            }
+            if (tmap.find(tname) == tmap.end()) {
+                err = "qwen35: LoRA adapter targets missing tensor '" + tname + "'";
+                return false;
+            }
+        }
+        int32_t n_promoted = 0;
+        for (auto & kv : tmap) {
+            tensor_loc & tl = kv.second;
+            if (!loras.has_target(kv.first)) {
+                continue;
+            }
+            if (fnfl_lora_set::dst_format_requires_imatrix(tl.info.type_name)) {
+                tl.fmt           = qfmt::q8_0;
+                tl.dst_type_name = "Q8_0";
+                ++n_promoted;
+            }
+            if (!loras.validate_tensor(kv.first, tl.info.type_name, tl.dst_type_name, tl.info.ne[0], tl.info.ne[1],
+                                       tl.info.ne[2], err)) {
+                return false;
+            }
+        }
+        if (n_promoted > 0) {
+            std::fprintf(stderr, "FNFL qwen35: LoRA promoted %d imatrix-required tensor(s) to Q8_0\n", n_promoted);
+        }
+    }
+    fnfl_lora_set * lora_ptr = loras.empty() ? nullptr : &loras;
 
     auto find_t = [&](const std::string & name, const tensor_loc *& out) -> bool {
         auto it = tmap.find(name);
@@ -483,7 +606,10 @@ bool load_weights(const std::string & model_path,
     };
     // Column (K) slices of a quantized row must start and end on a quant block
     auto cols_ok = [&](const tensor_loc * tl, const std::vector<std::pair<int32_t, int32_t>> & ranges) -> bool {
-        const int32_t be = qfmt_block_elems(tl->fmt);
+        int32_t be = qfmt_block_elems(tl->fmt);
+        if (lora_ptr != nullptr && lora_ptr->has_target(tl->info.name) && tl->info.block_elems > be) {
+            be = tl->info.block_elems;
+        }
         for (auto [c0, cn] : ranges) {
             if (be <= 0 || c0 % be != 0 || cn % be != 0) {
                 err = "qwen35: tensor '" + tl->info.name + "' (" + qfmt_name(tl->fmt) + ", " + std::to_string(be) +
@@ -513,9 +639,8 @@ bool load_weights(const std::string & model_path,
     } else if (host_embd_req) {
         const int32_t cols = static_cast<int32_t>(tl_embd->info.ne[0]);
         const int64_t rb   = qfmt_row_bytes(tl_embd->fmt, cols);
-        const size_t  nb   = static_cast<size_t>(hp.n_vocab) * static_cast<size_t>(rb);
         const mapped_shard & sh = shards[tl_embd->shard];
-        if (cols != hp.n_embd || rb <= 0 || tl_embd->info.offset + nb > sh.size || tl_embd->fmt == qfmt::unknown) {
+        if (cols != hp.n_embd || rb <= 0 || tl_embd->info.offset + tl_embd->info.bytes > sh.size || tl_embd->fmt == qfmt::unknown) {
             err = "qwen35: token_embd.weight has an unexpected shape for host_embd";
             return false;
         }
@@ -525,13 +650,16 @@ bool load_weights(const std::string & model_path,
         host_embd.row_bytes = rb;
         host_embd.saved_bytes_per_card =
             static_cast<uint64_t>(hp.n_vocab) * static_cast<uint64_t>(std::max<int64_t>(0, qfmt_row_bytes(tl_embd->fmt, cols / n_cards)));
-        host_embd.data.assign(sh.base + tl_embd->info.offset, sh.base + tl_embd->info.offset + nb);
+        if (lora_ptr != nullptr && lora_ptr->has_target("token_embd.weight")) {
+            if (!lora_ptr->merge_tensor("token_embd.weight", sh.base + tl_embd->info.offset, tl_embd->info.type_name,
+                                        tl_embd->dst_type_name, cols, hp.n_vocab, 1, host_embd.data, err)) {
+                return false;
+            }
+        } else {
+            const size_t nb = static_cast<size_t>(hp.n_vocab) * static_cast<size_t>(rb);
+            host_embd.data.assign(sh.base + tl_embd->info.offset, sh.base + tl_embd->info.offset + nb);
+        }
     }
-
-    // Check if MTP block blk.<n_layer> is actually present
-    const std::string mtp_eh_name = "blk." + std::to_string(hp.n_layer) + ".nextn.eh_proj.weight";
-    const bool has_mtp = (hp.n_nextn > 0) && (tmap.find(mtp_eh_name) != tmap.end());
-    if (!has_mtp) hp.n_nextn = 0;
 
     const tensor_loc * tl_out = embd_tied ? tl_embd : &tmap["output.weight"];
     if (!expect(tl_out, hp.n_embd, hp.n_vocab, false)) return false;
@@ -542,7 +670,7 @@ bool load_weights(const std::string & model_path,
 
     // Optional draft subset IDs
     std::vector<int32_t> subset_ids;
-    if (has_mtp && !draft_subset_path.empty()) {
+    if (!draft_subset_path.empty()) {
         std::ifstream ifs(draft_subset_path);
         int32_t id = 0;
         while (ifs >> id) {
@@ -596,6 +724,10 @@ bool load_weights(const std::string & model_path,
     const int32_t n_gdn       = hp.n_gdn_layers();
     const int32_t n_kv_layers = n_full + (has_mtp ? 1 : 0);
 
+    // Opt-in KV format / RoPE scaling (CLI overrides or CHINOOK_QWEN35_KV_FMT / CHINOOK_ROPE_*): sizes the KV cache below
+    kern::attn_cfg acfg;
+    if (!kern::attn_cfg_from_env(hp, acfg, err, attn_cli)) return false;
+
     // TP column splits of token_embd (D) must fall on its quant blocks
     if (!host_embd.active() && !embd_alias && !cols_ok(tl_embd, {{0, D_card}})) return false;
 
@@ -634,7 +766,7 @@ bool load_weights(const std::string & model_path,
         // on one card with a tied output, where it aliases the LM head below)
         size_t off_embd = 0;
         if (!host_embd.active() && !embd_alias) {
-            cc.tok_embd = plan_col_stripes(sb, *tl_embd, shards[tl_embd->shard].base, {{c * D_card, D_card}}, off_embd);
+            cc.tok_embd = plan_col_stripes(sb, *tl_embd, shards[tl_embd->shard].base, {{c * D_card, D_card}}, off_embd, lora_ptr);
         }
 
         // output_norm: replicated [D]
@@ -646,7 +778,7 @@ bool load_weights(const std::string & model_path,
         cc.vocab_off = v0;
         cc.vocab_n   = vn;
         size_t off_head = 0;
-        cc.lm_head = plan_row_slice(sb, *tl_out, shards[tl_out->shard].base, v0, vn, off_head);
+        cc.lm_head = plan_row_slice(sb, *tl_out, shards[tl_out->shard].base, v0, vn, off_head, lora_ptr);
 
         // Optional draft subset LM head for this card's vocab slice
         size_t off_dhead = 0;
@@ -664,7 +796,7 @@ bool load_weights(const std::string & model_path,
                 }
             }
             if (!card_sub_ids.empty()) {
-                cc.draft_lm_head  = plan_row_stripes(sb, *tl_out, shards[tl_out->shard].base, ranges, off_dhead);
+                cc.draft_lm_head  = plan_row_stripes(sb, *tl_out, shards[tl_out->shard].base, ranges, off_dhead, lora_ptr);
                 cc.draft_subset_n = static_cast<int32_t>(card_sub_ids.size());
             }
         }
@@ -696,17 +828,17 @@ bool load_weights(const std::string & model_path,
                 const int32_t o_cols_c  = n_head_card * hp.head_dim;
 
                 if (!m("attn_q.weight", D, static_cast<int64_t>(hp.n_head) * 2 * hp.head_dim)) return false;
-                lw.attn_q = plan_row_slice(sb, *tl, shards[tl->shard].base, c * q_rows_c, q_rows_c, lo.attn_q);
+                lw.attn_q = plan_row_slice(sb, *tl, shards[tl->shard].base, c * q_rows_c, q_rows_c, lo.attn_q, lora_ptr);
 
                 if (!m("attn_k.weight", D, static_cast<int64_t>(hp.n_head_kv) * hp.head_dim)) return false;
-                lw.attn_k = plan_row_slice(sb, *tl, shards[tl->shard].base, c * kv_rows_c, kv_rows_c, lo.attn_k);
+                lw.attn_k = plan_row_slice(sb, *tl, shards[tl->shard].base, c * kv_rows_c, kv_rows_c, lo.attn_k, lora_ptr);
 
                 if (!m("attn_v.weight", D, static_cast<int64_t>(hp.n_head_kv) * hp.head_dim)) return false;
-                lw.attn_v = plan_row_slice(sb, *tl, shards[tl->shard].base, c * kv_rows_c, kv_rows_c, lo.attn_v);
+                lw.attn_v = plan_row_slice(sb, *tl, shards[tl->shard].base, c * kv_rows_c, kv_rows_c, lo.attn_v, lora_ptr);
 
                 if (!m("attn_output.weight", static_cast<int64_t>(hp.n_head) * hp.head_dim, D) ||
                     !cols_ok(tl, {{c * o_cols_c, o_cols_c}})) return false;
-                lw.attn_out = plan_col_stripes(sb, *tl, shards[tl->shard].base, {{c * o_cols_c, o_cols_c}}, lo.attn_out);
+                lw.attn_out = plan_col_stripes(sb, *tl, shards[tl->shard].base, {{c * o_cols_c, o_cols_c}}, lo.attn_out, lora_ptr);
 
                 if (!v("attn_q_norm.weight", hp.head_dim, 1)) return false;
                 lo.attn_q_norm = sb.add_raw(shards[tl->shard].base + tl->info.offset, static_cast<size_t>(hp.head_dim) * 4);
@@ -729,16 +861,16 @@ bool load_weights(const std::string & model_path,
                 }
 
                 if (!m("attn_qkv.weight", D, conv_dim)) return false;
-                lw.attn_qkv = plan_row_stripes(sb, *tl, shards[tl->shard].base, qkv_r, lo.attn_qkv);
+                lw.attn_qkv = plan_row_stripes(sb, *tl, shards[tl->shard].base, qkv_r, lo.attn_qkv, lora_ptr);
 
                 if (!m("attn_gate.weight", D, hp.ssm_d_inner)) return false;
-                lw.attn_gate = plan_row_stripes(sb, *tl, shards[tl->shard].base, vc_r, lo.attn_gate);
+                lw.attn_gate = plan_row_stripes(sb, *tl, shards[tl->shard].base, vc_r, lo.attn_gate, lora_ptr);
 
                 if (!m("ssm_alpha.weight", D, hp.ssm_dt_rank)) return false;
-                lw.ssm_alpha = plan_row_stripes(sb, *tl, shards[tl->shard].base, vh_r, lo.ssm_alpha);
+                lw.ssm_alpha = plan_row_stripes(sb, *tl, shards[tl->shard].base, vh_r, lo.ssm_alpha, lora_ptr);
 
                 if (!m("ssm_beta.weight", D, hp.ssm_dt_rank)) return false;
-                lw.ssm_beta = plan_row_stripes(sb, *tl, shards[tl->shard].base, vh_r, lo.ssm_beta);
+                lw.ssm_beta = plan_row_stripes(sb, *tl, shards[tl->shard].base, vh_r, lo.ssm_beta, lora_ptr);
 
                 if (!v("ssm_a", hp.ssm_dt_rank, 1)) return false;
                 lo.ssm_a = plan_f32_stripes(sb, *tl, shards[tl->shard].base, vh_r);
@@ -753,18 +885,18 @@ bool load_weights(const std::string & model_path,
                 lo.ssm_norm = sb.add_raw(shards[tl->shard].base + tl->info.offset, static_cast<size_t>(hp.ssm_d_state) * 4);
 
                 if (!m("ssm_out.weight", hp.ssm_d_inner, D) || !cols_ok(tl, vc_r)) return false;
-                lw.ssm_out = plan_col_stripes(sb, *tl, shards[tl->shard].base, vc_r, lo.ssm_out);
+                lw.ssm_out = plan_col_stripes(sb, *tl, shards[tl->shard].base, vc_r, lo.ssm_out, lora_ptr);
             }
 
             // Dense SwiGLU FFN
             if (!m("ffn_gate.weight", D, hp.n_ff)) return false;
-            lw.ffn_gate = plan_row_slice(sb, *tl, shards[tl->shard].base, c * n_ff_card, n_ff_card, lo.ffn_gate);
+            lw.ffn_gate = plan_row_slice(sb, *tl, shards[tl->shard].base, c * n_ff_card, n_ff_card, lo.ffn_gate, lora_ptr);
 
             if (!m("ffn_up.weight", D, hp.n_ff)) return false;
-            lw.ffn_up = plan_row_slice(sb, *tl, shards[tl->shard].base, c * n_ff_card, n_ff_card, lo.ffn_up);
+            lw.ffn_up = plan_row_slice(sb, *tl, shards[tl->shard].base, c * n_ff_card, n_ff_card, lo.ffn_up, lora_ptr);
 
             if (!m("ffn_down.weight", hp.n_ff, D) || !cols_ok(tl, {{c * n_ff_card, n_ff_card}})) return false;
-            lw.ffn_down = plan_col_stripes(sb, *tl, shards[tl->shard].base, {{c * n_ff_card, n_ff_card}}, lo.ffn_down);
+            lw.ffn_down = plan_col_stripes(sb, *tl, shards[tl->shard].base, {{c * n_ff_card, n_ff_card}}, lo.ffn_down, lora_ptr);
 
             return true;
         };
@@ -792,7 +924,7 @@ bool load_weights(const std::string & model_path,
 
             if (!find_t(mp + "nextn.eh_proj.weight", tl) || !expect(tl, 2 * static_cast<int64_t>(D), D, false)) return false;
             // Replicated [D, 2*D] on each card to save a P2P round-trip per MTP step
-            cc.mtp.eh_proj = plan_row_slice(sb, *tl, shards[tl->shard].base, 0, D, moffs.eh_proj);
+            cc.mtp.eh_proj = plan_row_slice(sb, *tl, shards[tl->shard].base, 0, D, moffs.eh_proj, lora_ptr);
 
             if (tmap.find(mp + "nextn.shared_head_head.weight") != tmap.end() && c == 0) {
                 std::fprintf(stderr, "FNFL qwen35: %snextn.shared_head_head.weight present but unused: the MTP draft "
@@ -811,6 +943,11 @@ bool load_weights(const std::string & model_path,
             }
         }
 
+        // Verify every LoRA target was actually planned before touching VRAM or spending CPU time merging
+        if (c == 0 && lora_ptr != nullptr && !lora_ptr->verify_all_consumed(err)) {
+            return false;
+        }
+
         // Allocate single contiguous weight slab on device and copy via pinned staging
         cc.weight_bytes = align256(sb.cursor);
         if (!cuda_ok(cudaMalloc(&cc.weight_slab, cc.weight_bytes), "cudaMalloc weight_slab", err)) return false;
@@ -820,11 +957,28 @@ bool load_weights(const std::string & model_path,
             err = "qwen35: blas handle init failed";
             return false;
         }
+#ifdef FNFL_PASCAL
+        (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_DEFAULT_MATH);
+#else
+        (void) cublasSetMathMode(static_cast<cublasHandle_t>(cc.blas), CUBLAS_TENSOR_OP_MATH);
+#endif
 
         const cudaStream_t st = static_cast<cudaStream_t>(cc.stream);
+        std::vector<uint8_t> fill_buf;
         for (const auto & op : sb.ops) {
-            if (!cuda_ok(cudaMemcpyAsync(cc.weight_slab + op.dst, op.src, op.bytes, cudaMemcpyHostToDevice, st),
-                         "cudaMemcpyAsync weights", err)) {
+            if (op.fill) {
+                fill_buf.resize(op.bytes);
+                if (!op.fill(fill_buf.data(), op.bytes, err)) {
+                    return false;
+                }
+                if (!cuda_ok(cudaMemcpyAsync(cc.weight_slab + op.dst, fill_buf.data(), op.bytes,
+                                             cudaMemcpyHostToDevice, st),
+                             "cudaMemcpyAsync lora weights", err) ||
+                    !cuda_ok(cudaStreamSynchronize(st), "cudaStreamSynchronize lora weights", err)) {
+                    return false;
+                }
+            } else if (!cuda_ok(cudaMemcpyAsync(cc.weight_slab + op.dst, op.src, op.bytes, cudaMemcpyHostToDevice, st),
+                                "cudaMemcpyAsync weights", err)) {
                 return false;
             }
         }
@@ -902,7 +1056,8 @@ bool load_weights(const std::string & model_path,
             return cuda_ok(cudaMalloc(&p, count * sizeof(*p)), name, err);
         };
 
-        const size_t kv_elems = static_cast<size_t>(n_kv_layers) * n_ctx * n_kv_card * hp.head_dim;
+        // uint16_t elements; packed formats keep the uint16_t * cache and use kv_row_bytes(fmt) / 2 a head row
+        const size_t kv_elems = static_cast<size_t>(n_kv_layers) * kern::kv_layer_u16(acfg.fmt, n_ctx, n_kv_card, hp.head_dim);
         if (!alloc(cc.k_cache, kv_elems, "k_cache") || !alloc(cc.v_cache, kv_elems, "v_cache")) return false;
 
         const size_t gdn_s_elems = static_cast<size_t>(n_gdn) * v_head_card * hp.ssm_d_state * hp.ssm_d_state;
@@ -932,8 +1087,8 @@ bool load_weights(const std::string & model_path,
         if (!alloc(cc.x_buf,     mr * D, "x_buf") ||
             !alloc(cc.x_norm,    mr * D, "x_norm") ||
             !alloc(cc.h_nextn,   vb * D, "h_nextn") ||
-            !alloc(cc.mtp_x,     vb * D, "mtp_x") ||
-            !alloc(cc.mtp_eh,    vb * 2 * D, "mtp_eh") ||
+            (has_mtp && !alloc(cc.mtp_x,     vb * D, "mtp_x")) ||
+            (has_mtp && !alloc(cc.mtp_eh,    mr * 2 * D, "mtp_eh")) ||
             !alloc(cc.q_full,    mr * n_head_card * 2 * hp.head_dim, "q_full") ||
             !alloc(cc.q_buf,     mr * n_head_card * hp.head_dim, "q_buf") ||
             !alloc(cc.gate_buf,  mr * n_head_card * hp.head_dim, "gate_buf") ||
@@ -952,9 +1107,10 @@ bool load_weights(const std::string & model_path,
             !alloc(cc.a_f16,     mr * max_k, "a_f16") ||
             !alloc(cc.attn_part, vb * n_head_card * 32 * (hp.head_dim + 2), "attn_part") ||
             !alloc(cc.gdn_prefill_ws, n_gdn > 0 ? gdn_prefill_ws_floats(k_prefill_chunk, conv_ch_card, v_head_card) : 0, "gdn_prefill_ws") ||
-            !alloc(cc.d_tokens,    vb, "d_tokens") ||
-            !alloc(cc.d_pos,       1, "d_pos") ||
-            !alloc(cc.d_mtp_pos,   1, "d_mtp_pos") ||
+            !alloc(cc.d_tokens,      vb, "d_tokens") ||
+            !alloc(cc.d_prefill_tok, mr + 1, "d_prefill_tok") ||
+            !alloc(cc.d_pos,         1, "d_pos") ||
+            (has_mtp && !alloc(cc.d_mtp_pos,   1, "d_mtp_pos")) ||
             !alloc(cc.d_n_accept,  1, "d_n_accept") ||
             !alloc(cc.d_argmax_id, vb, "d_argmax_id") ||
             !alloc(cc.d_argmax_v,  vb, "d_argmax_v")) {
@@ -978,7 +1134,7 @@ bool load_weights(const std::string & model_path,
             if (!alloc(cc.p2p.seq_dev, 32, "p2p.seq_dev")) return false;
             if (host_mem) {
                 const unsigned fl = cudaHostAllocMapped | cudaHostAllocPortable;
-                if (!cuda_ok(cudaHostAlloc(reinterpret_cast<void **>(&cc.p2p.send_buf), 2 * mr * D * sizeof(float), fl),
+                if (!cuda_ok(cudaHostAlloc(reinterpret_cast<void **>(&cc.p2p.send_buf), 4 * mr * D * sizeof(float), fl),
                              "cudaHostAlloc p2p.send_buf", err) ||
                     !cuda_ok(cudaHostAlloc(reinterpret_cast<void **>(&cc.p2p.flag_loc), 2048, fl),
                              "cudaHostAlloc p2p.flag_loc", err)) return false;
@@ -990,7 +1146,7 @@ bool load_weights(const std::string & model_path,
                     return false;
                 }
             } else {
-                if (!alloc(cc.p2p.send_buf, 2 * mr * D, "p2p.send_buf")) return false;
+                if (!alloc(cc.p2p.send_buf, 4 * mr * D, "p2p.send_buf")) return false; // 4 slots (see the kernels)
 #ifdef FNFL_HIP
                 if (!cuda_ok(hipExtMallocWithFlags(reinterpret_cast<void **>(&cc.p2p.flag_loc), 2048, hipDeviceMallocUncached),
                              "hipExtMallocWithFlags p2p.flag_loc", err)) return false;
@@ -1011,7 +1167,166 @@ bool load_weights(const std::string & model_path,
         cards[1].p2p.flag_rem = cards[0].p2p.flag_loc;
     }
 
+    if (lora_ptr != nullptr) {
+        if (!lora_ptr->verify_all_consumed(err)) {
+            return false;
+        }
+        timespec lora_ts1{};
+        clock_gettime(CLOCK_MONOTONIC, &lora_ts1);
+        const double sec = (lora_ts1.tv_sec - lora_ts0.tv_sec) + (lora_ts1.tv_nsec - lora_ts0.tv_nsec) * 1e-9;
+        std::fprintf(stderr, "FNFL qwen35: LoRA merged %zu target tensor(s) across %d card(s) in %.2f s (%s)\n",
+                     lora_ptr->n_targets(), n_cards, sec, lora_ptr->summary().c_str());
+        std::fflush(stderr);
+    }
+
     return true;
 }
+
+namespace kern {
+
+namespace {
+
+bool env_str(const char * name, std::string & out) {
+    const char * v = std::getenv(name);
+    if (v == nullptr || *v == '\0') return false;
+    out = v;
+    return true;
+}
+
+bool env_num(const char * name, double & out, std::string & err) {
+    std::string v;
+    if (!env_str(name, v)) return true;
+    char *       end = nullptr;
+    const double r   = std::strtod(v.c_str(), &end);
+    if (end == v.c_str() || *end != '\0' || !std::isfinite(r)) {
+        err = std::string("qwen35: ") + name + "=" + v + " is not a finite number";
+        return false;
+    }
+    out = r;
+    return true;
+}
+
+} // namespace
+
+bool attn_cfg_from_env(const hparams & hp, attn_cfg & cfg, std::string & err, const attn_cli_overrides * cli) {
+    cfg = attn_cfg{};
+    std::string v;
+    const bool has_cli_kv = cli != nullptr && !cli->kv_format.empty();
+    if (has_cli_kv) {
+        v = cli->kv_format;
+    }
+    if (has_cli_kv || env_str("CHINOOK_QWEN35_KV_FMT", v)) {
+        if (v == "fp16" || v == "f16") {
+            cfg.fmt = kv_fmt::f16;
+        } else if (v == "fwht_q4") {
+            cfg.fmt = kv_fmt::fwht_q4;
+        } else if (v == "fwht_q3") {
+            cfg.fmt = kv_fmt::fwht_q3;
+        } else if (has_cli_kv && (v == "bf16" || v == "q8")) {
+            std::fprintf(stderr, "qwen35: warning: --fnfl-kv-format %s is not used by qwen35; keeping fp16\n",
+                         v.c_str());
+            cfg.fmt = kv_fmt::f16;
+        } else {
+            err = std::string("qwen35: ") + (has_cli_kv ? "--fnfl-kv-format " : "CHINOOK_QWEN35_KV_FMT=") + v +
+                  " is not fp16, fwht_q4 or fwht_q3";
+            return false;
+        }
+    }
+    fn::kv::rope_cfg & r = cfg.rope;
+    const bool has_cli_rope = cli != nullptr && !cli->rope_scale.empty();
+    if (has_cli_rope) {
+        v = cli->rope_scale;
+    }
+    if (has_cli_rope || env_str("CHINOOK_ROPE_SCALE", v)) {
+        if (v == "none") {
+            r.mode = fn::kv::rope_none;
+        } else if (v == "yarn") {
+            r.mode = fn::kv::rope_yarn;
+        } else if (v == "ntk") {
+            r.mode = fn::kv::rope_ntk;
+        } else if (v == "dca") {
+            r.mode = fn::kv::rope_dca;
+        } else {
+            err = std::string("qwen35: ") + (has_cli_rope ? "--fnfl-rope-scale " : "CHINOOK_ROPE_SCALE=") + v +
+                  " is not none, yarn, ntk or dca";
+            return false;
+        }
+    }
+    double factor = 1.0, orig = hp.n_ctx_train, bf = 32.0, bs = 1.0, chunk = -1.0, local = -1.0;
+    if (!env_num("CHINOOK_ROPE_FACTOR", factor, err) || !env_num("CHINOOK_ROPE_ORIG_CTX", orig, err) ||
+        !env_num("CHINOOK_ROPE_BETA_FAST", bf, err) || !env_num("CHINOOK_ROPE_BETA_SLOW", bs, err) ||
+        !env_num("CHINOOK_ROPE_DCA_CHUNK", chunk, err) || !env_num("CHINOOK_ROPE_DCA_LOCAL", local, err)) {
+        return false;
+    }
+    if (cli != nullptr) {
+        if (cli->rope_factor > 0.0f) factor = static_cast<double>(cli->rope_factor);
+        if (cli->rope_orig_ctx > 0) orig = static_cast<double>(cli->rope_orig_ctx);
+        if (cli->rope_dca_chunk > 0) chunk = static_cast<double>(cli->rope_dca_chunk);
+        if (cli->rope_dca_local >= 0) local = static_cast<double>(cli->rope_dca_local);
+    }
+    if (!std::isfinite(factor) || !std::isfinite(orig) || !std::isfinite(bf) || !std::isfinite(bs) ||
+        factor < 1.0 || orig < 1.0 || bf <= bs) {
+        err = "qwen35: rope factor must be finite >= 1, orig_ctx >= 1, beta_fast > beta_slow";
+        return false;
+    }
+    if (r.mode == fn::kv::rope_none) {
+        std::string tmp;
+        const bool has_orig_override =
+            (cli != nullptr && cli->rope_orig_ctx > 0) || env_str("CHINOOK_ROPE_ORIG_CTX", tmp);
+        if (factor > 1.0 || has_orig_override || chunk > 0.0 || local >= 0.0) {
+            std::fprintf(stderr,
+                         "qwen35: warning: RoPE numeric overrides were set while rope_scale is none; ignoring them\n");
+        }
+    }
+    r.factor    = static_cast<float>(factor);
+    r.orig_ctx  = static_cast<int32_t>(orig);
+    r.beta_fast = static_cast<float>(bf);
+    r.beta_slow = static_cast<float>(bs);
+    if (r.mode == fn::kv::rope_dca) {
+        r.dca_chunk = chunk > 0.0 ? static_cast<int32_t>(chunk) : r.orig_ctx;
+        r.dca_local = local >= 0.0 ? static_cast<int32_t>(local) : r.dca_chunk / 8;
+        if (r.dca_chunk < 2 || r.dca_local < 0 || r.dca_local >= r.dca_chunk) {
+            err = "qwen35: DCA needs CHINOOK_ROPE_DCA_CHUNK >= 2 and 0 <= CHINOOK_ROPE_DCA_LOCAL < chunk";
+            return false;
+        }
+    }
+    fn::kv::rope_cfg_finalize(r, hp.rope_freq_base, hp.n_rot);
+    if ((cfg.fmt != kv_fmt::f16 || r.mode == fn::kv::rope_dca) && hp.head_dim != 128 && hp.head_dim != 256) {
+        err = "qwen35: CHINOOK_QWEN35_KV_FMT / DCA need head_dim 128 or 256, the model has " +
+              std::to_string(hp.head_dim);
+        return false;
+    }
+    return true;
+}
+
+std::string attn_cfg_describe(const attn_cfg & cfg) {
+    const char * f = cfg.fmt == kv_fmt::fwht_q4 ? "fwht_q4" : (cfg.fmt == kv_fmt::fwht_q3 ? "fwht_q3" : "fp16");
+    const fn::kv::rope_cfg & r = cfg.rope;
+    std::string s = std::string("KV ") + f;
+    char buf[160];
+    switch (r.mode) {
+        case fn::kv::rope_yarn:
+            std::snprintf(buf, sizeof(buf), ", RoPE yarn x%.3g (orig %d, beta %.3g/%.3g, mscale %.4f)",
+                          static_cast<double>(r.factor), r.orig_ctx, static_cast<double>(r.beta_fast),
+                          static_cast<double>(r.beta_slow), static_cast<double>(r.mscale));
+            s += buf;
+            break;
+        case fn::kv::rope_ntk:
+            std::snprintf(buf, sizeof(buf), ", RoPE dynamic NTK x%.3g (orig %d)", static_cast<double>(r.factor),
+                          r.orig_ctx);
+            s += buf;
+            break;
+        case fn::kv::rope_dca:
+            std::snprintf(buf, sizeof(buf), ", RoPE dual-chunk (chunk %d, local %d)", r.dca_chunk, r.dca_local);
+            s += buf;
+            break;
+        default:
+            s += ", RoPE standard";
+            break;
+    }
+    return s;
+}
+
+} // namespace kern
 
 } // namespace fn::qwen35

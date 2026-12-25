@@ -72,7 +72,9 @@ struct step_info {
     // catch-up; bootstrap and generate: their one round
     double to_draft_s = -1, to_verify_s = -1, to_catchup_s = -1, to_one_s = -1;
     bool joint = false; // FMU2: the verify round was a joint round's lane (step_joint)
+    bool joint_d = false; // the depth was chosen for a joint round, whether or not the slot then verified in one
     bool lookup = false; // --fnfl-lookup: the proposals came from the context (no draft step), not the draft head
+    bool symbolic = false; // --fnfl-symbolic-draft: the proposals came from CPU symbolic refactor drafter
     // TTTS1 (engine_config::record_hash): the step's decision hash (the sampler record's, fn/kernels/samp/samp.h)
     uint64_t hash  = 0;
 };
@@ -116,9 +118,6 @@ bool step_rest(target & t, int32_t budget, const std::vector<int32_t> & eog, std
 void set_lookup(int32_t min_match, int32_t min_props = 4);
 int32_t lookup_min_match();
 int32_t lookup_min_props();
-// the lookup proposals for the context tok (ending with the pending token): the tokens after the most recent earlier
-// occurrence of its last m tokens, at most max_n of them, into prop; returns their count (0: no match)
-int32_t lookup_propose(const std::vector<int32_t> & tok, int32_t m, int32_t max_n, int32_t * prop);
 // lookup: --fnfl-lookup may replace the draft step (off in the joint rounds, whose lanes share one draft depth)
 bool step_propose(target & t, int32_t budget, int32_t d, std::chrono::steady_clock::time_point t0, step_info & s,
                   std::string & err, const after_draft_fn * after_draft = nullptr, bool lookup = true, bool allow_trunc = true,
@@ -137,17 +136,22 @@ void step_caught(const std::vector<int32_t> & eog, const round_result & r, std::
 // with its checks recorded, unless the review keeps them as documented debug options
 struct engine_config {
     std::string model_path;     // the first target shard (target_options::model_path)
+    std::string ple_gguf;       // optional standalone GGUF overriding per_layer_token_embd.weight
     int32_t n_ctx_slot = 0;     // the slot's cells
     draft_options draft;        // on, dense, the subset file
     std::vector<int32_t> eog;   // the end-of-generation IDs (the vocabulary's set, then --fnfl-test-eog's)
     int32_t test_fail_step = 0; // TEST (SV1, --fnfl-test-fail-step K): step K of the next request fails once; 0 off
     bool log_steps = false;     // TEST (SV1, with --fnfl-check-state): one line a step; off in timing runs
     double timeout_s = 60.0;    // a round's completion wait
-    // the launch sampling until a request sets its own (TK1: the server's --temp, --top-k, --top-p, --min-p)
+    // the launch sampling until a request sets its own (TK1: the server's --temp, --top-k, --top-p, --min-p, penalties)
     float temp = 1.0f;
     int32_t top_k = 20;
     float top_p = 0.95f;
     float min_p = 0.05f;
+    int32_t penalty_last_n = 64;
+    float penalty_repeat = 1.0f;
+    float penalty_freq = 0.0f;
+    float penalty_present = 0.0f;
     int32_t spec_d = spec_d_default; // SP2: the drafts a speculative step proposes, 1..4 (--fnfl-spec-d)
     // J12 (--fnfl-adaptive-d/window/cooldown/margin): lagging accept-rate controller for spec_d
     bool    adaptive_d        = false;
@@ -160,7 +164,10 @@ struct engine_config {
     float       dflash2_tau     = 0.0f;
     float       mtp_tau         = 0.0f;
     int32_t     dflash2_retrieve = 0;
+    int32_t     dflash2_far_cap  = 0;
     bool        hybrid           = false;
+    bool        symbolic_draft   = false; // --fnfl-symbolic-draft / CHINOOK_SYMBOLIC_DRAFT=1
+    symbolic_tokenizer symbolic_tok;
     // ME3 (--ex-executor, --fnfl-expert-executor): false, the graph executor (the default, cached or not, one device
     // or two); true, the eager paired enqueue (the explicit diagnostic and ME3's base arm). experts, when set, makes
     // the routed experts' service (fn/runtime/expert_cache.h) after every other allocation of the engine, which then
@@ -218,6 +225,7 @@ struct joint_step_out {
     int32_t d = 0;      // J11-M: step's draft proposals (speculative step; 0 otherwise)
     int32_t a = 0;      // J11-M: accepted drafts
     bool lookup = false; // true when --fnfl-lookup proposed instead of the draft head
+    bool symbolic = false; // true when --fnfl-symbolic-draft proposed instead of lookup or the draft head
     // GLFL16 thinking budget: the reasoning tokens out[j] added to the request's count, and bit j: out[j] was a
     // closing token the budget forced (engine::think_step)
     int32_t think_add[max_step_tokens] = {};
@@ -358,7 +366,7 @@ class engine {
     // out holds max_step_tokens tokens. MU1: the slot's next cells mapped first (the KV pool; an idle slot reclaimed
     // when the pool is full; no_context when it stays full)
     run_status step(int32_t slot, int32_t * out, int32_t & n_out, bool & end, int32_t * d_out = nullptr,
-                    int32_t * a_out = nullptr, bool * lookup_out = nullptr);
+                    int32_t * a_out = nullptr, bool * lookup_out = nullptr, bool * symbolic_out = nullptr);
     // FMU2: one step of each of n distinct slots (1..4), as step each: the slots whose step is a speculative one at
     // d = 4 take their verify rounds as one joint round (fn/runtime/joint.h) when two or more do, between their own
     // draft steps and catch-ups; every other slot's step runs alone. res[k] is slots[k]'s (step's outputs and status)
@@ -370,6 +378,9 @@ class engine {
     // refused at prefill's `n_reuse > held` guard (w161-micro, run 20261120-124217). tokens: the rows
     // the blob stands for, verified against the blob's key before the slot is touched.
     run_status state_adopt(int32_t slot, const void * blob, int64_t bytes, const std::vector<int32_t> & tokens);
+    bool       state_adoptable(int32_t slot) const;
+    void       set_state_fingerprint(const uint8_t fp[32]);
+    bool       state_fingerprint(uint8_t out[32]) const;
     // TTTS1: the split's truncate agreement. in_place: the slot's state matches its ledger (the cut kept it; false:
     // the next prefill restores a checkpoint or re-prefills). to_restore: an in-place slot restores at the next
     // prefill instead (its other box could not keep it), holding the same tokens
@@ -611,7 +622,8 @@ class engine {
     // step's halves around its rounds: the checks and cells (b: the budget), and the record of a step that ran or not
     run_status step_enter(int32_t slot, const int32_t * out, int32_t & b);
     run_status step_leave(int32_t slot, bool ran, const step_info & s, int32_t * out, int32_t & n_out, bool & end,
-                          int32_t * d_out = nullptr, int32_t * a_out = nullptr, bool * lookup_out = nullptr);
+                          int32_t * d_out = nullptr, int32_t * a_out = nullptr, bool * lookup_out = nullptr,
+                          bool * symbolic_out = nullptr);
     // the slot's open request's closing check and summary (ended: why it ended)
     void finish(slot_rt & x, const char * ended);
     int32_t budget(const slot_rt & x) const;

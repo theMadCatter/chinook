@@ -71,6 +71,7 @@ json task_params::to_json(bool only_metrics) const {
             {"chat_format",               common_chat_format_name(chat_parser_params.format)},
             {"reasoning_format",          common_reasoning_format_name(chat_parser_params.reasoning_format)},
             {"reasoning_in_content",      chat_parser_params.reasoning_in_content},
+            {"reasoning_loop_detect",     sampling.reasoning_loop_detect},
             {"generation_prompt",         chat_parser_params.generation_prompt},
             {"samplers",                  samplers},
             {"timings_per_token",         timings_per_token},
@@ -129,6 +130,7 @@ json task_params::to_json(bool only_metrics) const {
         {"chat_format",               common_chat_format_name(chat_parser_params.format)},
         {"reasoning_format",          common_reasoning_format_name(chat_parser_params.reasoning_format)},
         {"reasoning_in_content",      chat_parser_params.reasoning_in_content},
+        {"reasoning_loop_detect",     sampling.reasoning_loop_detect},
         {"generation_prompt",         chat_parser_params.generation_prompt},
         {"samplers",                  samplers},
         {"timings_per_token",         timings_per_token},
@@ -194,10 +196,29 @@ static std::string tc1_heal_args(const std::string & args) {
     }
     while (!out.empty() && (out.back() == ':' || out.back() == ',' || std::isspace((unsigned char) out.back()))) {
         if (out.back() == ':') {
-            // a key without a value: drop the key
+            // a key without a value: drop the key (skip any whitespace before ':' and escaped quotes)
             out.pop_back();
-            const size_t q = out.rfind('"', out.size() - 2);
-            out.erase(q == std::string::npos ? 0 : q);
+            while (!out.empty() && std::isspace((unsigned char) out.back())) {
+                out.pop_back();
+            }
+            if (out.size() >= 2 && out.back() == '"') {
+                size_t q = out.size() - 2;
+                while (q > 0) {
+                    if (out[q] == '"') {
+                        size_t bs = 0;
+                        while (q > bs && out[q - 1 - bs] == '\\') {
+                            ++bs;
+                        }
+                        if ((bs & 1u) == 0u) {
+                            break;
+                        }
+                    }
+                    --q;
+                }
+                out.erase(out[q] == '"' ? q : 0);
+            } else {
+                out.clear();
+            }
         } else {
             out.pop_back();
         }
@@ -1673,19 +1694,59 @@ std::string server_task_result_metrics::to_metrics() {
 
     // J12 (adaptive depth): telemetry emitted once adaptive depth actually ran
     uint64_t adapt_d_tot = 0;
-    for (int d = 1; d <= 7; d++) {
+    int      adapt_d_max = 7;
+    for (int d = 1; d <= 15; d++) {
         adapt_d_tot += metrics.fnfl_adaptive_d_hist[d];
+        if (metrics.fnfl_adaptive_d_hist[d] > 0 && d > adapt_d_max) {
+            adapt_d_max = d;
+        }
     }
     if (adapt_d_tot > 0) {
         prometheus << "# HELP llamacpp:fnfl_adaptive_d_hist FNFL speculative steps run per spec_d actually used\n"
                    << "# TYPE llamacpp:fnfl_adaptive_d_hist counter\n";
-        for (int d = 1; d <= 7; d++) {
+        for (int d = 1; d <= adapt_d_max; d++) {
             prometheus << "llamacpp:fnfl_adaptive_d_hist{d=\"" << d << "\"} "
                        << metrics.fnfl_adaptive_d_hist[d] << "\n";
         }
         prometheus << "# HELP llamacpp:fnfl_adaptive_changes_total FNFL adaptive depth policy changes\n"
                    << "# TYPE llamacpp:fnfl_adaptive_changes_total counter\n"
                    << "llamacpp:fnfl_adaptive_changes_total " << metrics.fnfl_adaptive_changes << "\n";
+    }
+
+    // Metadata-only prompt-cache & admission observability counters (printed as exact uint64 integers)
+    if (metrics.fnfl_pc.n_admissions > 0 || metrics.fnfl_pc.disk_active || metrics.fnfl_pc.n_dumps > 0) {
+        const auto & pc = metrics.fnfl_pc;
+        auto add_u64 = [&prometheus](const char * type, const char * name, const char * help, uint64_t val) {
+            prometheus << "# HELP llamacpp:" << name << " " << help << "\n"
+                       << "# TYPE llamacpp:" << name << " " << type << "\n"
+                       << "llamacpp:" << name << " " << val << "\n";
+        };
+        add_u64("counter", "fnfl_pc_admissions_total",                    "Total FNFL prompt admissions observed",                                         pc.n_admissions);
+        add_u64("counter", "fnfl_pc_token_lcp_tokens_total",              "Cumulative slot token-level LCP at admission",                                pc.token_lcp_tokens);
+        add_u64("counter", "fnfl_pc_restored_checkpoint_tokens_total",    "Cumulative actual restored checkpoint tokens reported by the engine",         pc.restored_ckpt_tokens);
+        add_u64("counter", "fnfl_pc_processed_tokens_total",              "Cumulative prompt tokens processed by the engine after restore",              pc.processed_tokens);
+        add_u64("counter", "fnfl_pc_ram_skipped_eligible_total",          "Eligible RAM cache blobs skipped because size <= slot token LCP",             pc.ram_skipped_eligible);
+        add_u64("counter", "fnfl_pc_ram_skipped_above_ckpt_total",        "Admissions where a skipped RAM blob exceeded the actual restored checkpoint", pc.ram_skipped_above_ckpt);
+        add_u64("counter", "fnfl_pc_ram_skipped_above_ckpt_tokens_total", "Cumulative tokens by which skipped RAM blobs exceeded actual restored ckpt",  pc.ram_skipped_above_ckpt_tokens);
+        add_u64("counter", "fnfl_pc_ram_adopts_total",                    "Total RAM prompt-cache blob adoptions",                                       pc.ram_adopts);
+        add_u64("counter", "fnfl_pc_ram_adopt_tokens_total",              "Total prompt tokens adopted from RAM cache blobs",                            pc.ram_adopt_tokens);
+        add_u64("counter", "fnfl_pc_ram_upload_bytes_total",              "Total bytes uploaded to GPU from RAM cache blobs",                            pc.ram_upload_bytes);
+        add_u64("counter", "fnfl_pc_disk_adopts_total",                   "Total NVMe cartridge adoptions",                                              pc.disk_adopts);
+        add_u64("counter", "fnfl_pc_disk_adopt_tokens_total",             "Total prompt tokens adopted from NVMe cartridges",                            pc.disk_adopt_tokens);
+        add_u64("counter", "fnfl_pc_disk_upload_bytes_total",             "Total bytes uploaded to GPU from NVMe cartridges",                            pc.disk_upload_bytes);
+        add_u64("counter", "fnfl_pc_disk_misses_total",                   "Total NVMe cartridge lookup misses",                                          pc.disk_misses);
+        add_u64("counter", "fnfl_pc_dumps_total",                         "Total prompt-cache state blob dumps",                                         pc.n_dumps);
+        add_u64("counter", "fnfl_pc_dump_bytes_total",                    "Total state blob bytes dumped from GPU",                                      pc.dump_bytes);
+        if (pc.disk_active) {
+            add_u64("counter", "fnfl_pc_disk_puts_total",          "Total NVMe cartridges committed to disk",                       pc.disk_puts);
+            add_u64("counter", "fnfl_pc_disk_evictions_total",     "Total NVMe cartridges evicted by LRU quota",                    pc.disk_evictions);
+            add_u64("counter", "fnfl_pc_disk_quarantined_total",   "Total corrupt or incompatible NVMe cartridges quarantined",     pc.disk_quarantined);
+            add_u64("counter", "fnfl_pc_disk_write_dropped_total", "Total async NVMe writes dropped due to bounded queue full",     pc.disk_write_dropped);
+            add_u64("counter", "fnfl_pc_disk_write_errors_total",  "Total async NVMe write or commit errors",                       pc.disk_write_errors);
+            add_u64("gauge",   "fnfl_pc_disk_entries",             "Current NVMe cartridges indexed in --fnfl-pc-dir",              pc.disk_entries);
+            add_u64("gauge",   "fnfl_pc_disk_used_bytes",          "Current NVMe bytes used in --fnfl-pc-dir",                      pc.disk_used_bytes);
+            add_u64("gauge",   "fnfl_pc_disk_quota_bytes",         "Configured NVMe byte quota for --fnfl-pc-dir (0 = unlimited)",  pc.disk_quota_bytes);
+        }
     }
 
     return prometheus.str();

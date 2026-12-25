@@ -61,7 +61,7 @@ To stop the server, send it SIGTERM. Both cards should then return to 0 MiB.
 ### Launch sampling
 
 - `--temp T` (default 1.0), `--top-k K` (default 20), `--top-p P` (default 0.95) and `--min-p P` (default 0.05) set the sampling a request gets when it does not choose its own. The defaults are the model's recommended settings.
-- At a temperature above 0, top-k must be from 1 to 256.
+- At a temperature above 0, the core engine requires top-k from 1 to 256. Standalone engines support larger values and use the full vocabulary when top-k is 0.
 
 ### FNFL settings
 
@@ -79,10 +79,12 @@ To stop the server, send it SIGTERM. Both cards should then return to 0 MiB.
   - `sparse` reads only the 512 blocks the target's own sparse-attention indexer picked, which is much cheaper at depth.
   - The development machine serves with `sparse`, together with `--fnfl-spec-d 2`, and `fnfl-serve.sh` starts with both by default.
 - **`--fnfl-kv-format q8|bf16`** (default `q8` on the two-card engine): the KV cache's format. `q8` is int8 with an FP16 scale every 64 values and passed the engine's KL bounds; `bf16` is the 16-bit cache. The expert-cache configurations use `bf16` and refuse `q8`.
-- **`--fnfl-ple-table lazy|full`** (default `lazy`): what happens to the model's 26.9 GiB per-layer-embedding table.
-  - `lazy` leaves it memory-mapped and hints the pages each step will read, so the first requests may fault some in from disk.
-  - `full` reads the whole table into RAM at startup and pins it there. That makes startup longer and needs about 27 GiB of free host memory.
-  - Either way the results are the same; only timing differs.
+- **`--fnfl-ple-table lazy|full`** (default `lazy`): what happens to the model's host-resident per-layer-embedding (`per_layer_token_embd.weight`) table.
+  - Table size depends on format and model: for Qwen4-35B-A3B (`[128, 160003584]`), `IQ4_NL` is ~10.73 GiB, `Q8_0` is ~20.27 GiB, and native `BF16` is ~38.15 GiB; for Flash-Next (`[160, 320001536]`), `IQ4_NL` is ~26.82 GiB and `BF16` is ~95.37 GiB. All supported formats (`Q8_0`, `IQ4_NL`, `Q5_0`, `Q5_1`, `BF16`) stay memory-mapped in place with zero VRAM overhead and no load-time format conversion.
+  - `lazy` leaves the table file-backed in the OS page cache and issues `WILLNEED` hints for the rows each step reads. By default, `--fnfl-ple-warm on` reads the table into the page cache on a background thread right after load (the server starts immediately) and `mlock`s it only when `MemAvailable >= table_size + 16 GiB` (for Qwen4 BF16 PLE, roughly 54+ GiB available host RAM); pass `--fnfl-ple-warm off` to skip the background warm on tighter hosts.
+  - `full` populates and pins the whole table at startup (`cudaHostRegister`), which adds startup time and requires enough free host RAM for the full table (for example ~38.15 GiB for Qwen4 BF16 PLE).
+  - Either way the gathered rows are bit-identical; only paging latency differs.
+- **`--fnfl-ple-gguf PATH`**: load `per_layer_token_embd.weight` from a standalone GGUF file (such as an Unsloth BF16 PLE shard) instead of the model's own shards, without renaming or symlinking shard 2. Any `general.architecture` or `qwen4exp.ple.*` metadata keys present in the override file and the tensor shape (`ne[0]`, row count bounds) are validated against the loaded model. When running a two-machine split (`--fnfl-split-layer`), pass the same file via `--ple-gguf PATH` on the follower (`fnfl-drive stage`) so the X-HELLO file hash matches on both boxes.
 
 ### Vision on the host CPU
 
@@ -109,6 +111,11 @@ only apply when `--mmproj` is present, and every one of them defaults to what FN
   weight set (about 853 MiB against 1707 MiB), encodes roughly 10% faster, and measured equal-or-better parity
   against the FP64 oracle at every geometry tested; it costs about 0.7 s more at load, and the loader reports the
   error energy the conversion moved.
+- **`--fnfl-vision-host-cache-mb N`** (0 to 16384, default `1024`, env `CHINOOK_VISION_HOST_CACHE_MB`): host-RAM LRU
+  cache budget in MiB for `--fnfl-vision-host` merged image embeddings (0 B VRAM; `0` disables). Keys each encoded
+  image by its 128-bit content digest (encoded-bytes digest + normalized patch-row hash) and token geometry `(nx, ny)`,
+  so re-prefilling an evicted or resumed screenshot-heavy session uploads cached embeddings in ~1-2 ms per image
+  instead of re-encoding them on CPU.
 
 The cost is latency, and only on the reads that carry an image. A 640x480 image takes about 2.03 s of host encoding
 against 42.6 ms on the cards; 1920x1088 takes about 26.8 s against a quarter of a second. While a host encode runs,
@@ -139,7 +146,8 @@ The server stops at load with a message for:
 
 - `--embedding` or `--rerank`
 - `--mmproj` with any projector other than the model's own `mmproj-BF16.gguf`, or `--mmproj-url`
-- `--lora`
+- `--lora-init-without-apply` (Chinook merges `--lora` / `--lora-scaled` adapters at load time)
+- `--lora` or `--lora-scaled` with `--fnfl-split-layer` (the follower cannot load adapters)
 
 ### Accepted but without effect
 
@@ -227,7 +235,7 @@ Measured speeds are in the [README](../../README.md#which-setup-for-your-cards).
 - **Web UI:** `GET /`, when the build embedded it.
 - **Refused:**
   - embeddings and reranking
-  - LoRA adapters
+  - runtime `/lora-adapters` management (use load-time `--lora` / `--lora-scaled`)
   - `POST /slots/0?action=save` and `restore`
 
   `action=erase` works and empties the slot.
@@ -238,23 +246,23 @@ Measured speeds are in the [README](../../README.md#which-setup-for-your-cards).
 A request can set:
 
 - `temperature`
-- `top_k` (1 to 256 at a temperature above 0)
+- `top_k` (the 1 to 256 limit applies to the core engine at a temperature above 0)
 - `top_p`
 - `min_p`
 - `seed`
-- `max_tokens` (or `n_predict`)
+- `max_tokens` (or `n_predict`). On `/completion`, zero processes the prompt and returns no generated tokens. Set `cache_prompt` to reuse the prefix.
+- `repeat_last_n`, `repeat_penalty`, `frequency_penalty` and `presence_penalty`
+- `ignore_eos`
 - `stop`
 
 Anything it leaves out comes from the launch settings.
 
-- **Temperature 0** is greedy decoding, and it is deterministic.
-- **At a temperature above 0** the same request with the same seed gives the same tokens.
+- **Temperature 0** selects the highest logit after penalties.
+- **For reproducible tests**, keep the seed and cached prefix the same. Reusing a prefix can change the prefill batch size and the resulting logits.
 - **Speculative decoding does not change what is sampled.** Each drafted token is accepted or rejected with the exact rule that keeps the output distributed as the target model's own (see [engine.md](engine.md#a-decode-step)).
 
 The request is refused with `not supported by FNFL: ...`, naming each field, if it asks for any of these:
 
-- repeat, frequency or presence penalties
-- `ignore_eos`
 - `logit_bias`
 - `n_probs` or `logprobs`
 - DRY, XTC, `typical_p`, `top_n_sigma`, mirostat, dynamic temperature or `adaptive_target`
@@ -352,7 +360,7 @@ FNFL request: ended eog; steps 8098 (bootstrap 1, speculative 8097, generate 0);
   - At 198,720 cells, 2.41 GiB is left free on each card.
   - At 262,144 cells, 1.47 GiB is left free.
   - The [engine description](engine.md#memory) lists the parts.
-- **The host** memory-maps the two model files, 75.8 GB. After the load, only the per-layer-embedding table (26.9 GiB) is still read. Its pages stay in the page cache while memory allows, or permanently with `--fnfl-ple-table full`. The server process itself uses well under 1 GiB of anonymous memory.
+- **The host** memory-maps the model shards (and `--fnfl-ple-gguf` if set). After the load, only the per-layer-embedding table is still read (`Q8_0`, `IQ4_NL`, `Q5_0`, `Q5_1`, or native `BF16`, all mapped in place: ~26.8 GiB for Flash-Next `IQ4_NL`, ~10.7 GiB for Qwen4 `IQ4_NL`, ~20.3 GiB for Qwen4 `Q8_0`, or ~38.15 GiB for Qwen4 `BF16`). Its pages stay in the page cache while memory allows (`--fnfl-ple-table lazy` with optional background `--fnfl-ple-warm on|off`), or pinned at startup with `--fnfl-ple-table full`. The server process itself uses well under 1 GiB of anonymous memory.
 
 ## Two machines: the production launch
 
@@ -471,7 +479,7 @@ MMPROJ=/path/to/mmproj-BF16.gguf fn/tools/fnfl-serve.sh start --split
 - **The load fails while reserving memory.** Another process holds memory on one of the cards, or `-c` is too large for it. Check `nvidia-smi`.
 - **The load fails when it enables peer access, or the first request fails in a card-to-card exchange.** The two cards cannot reach each other directly. Check `nvidia-smi topo -p2p r`. On AMD boards, boot with `iommu=pt`.
 - **The first replies are slower than later ones.** With the lazy table, the first requests read per-layer-embedding pages from disk. Either let the page cache warm up or use `--fnfl-ple-table full`.
-- **A request is refused with `not supported by FNFL`.** Remove the named field. Many clients send `presence_penalty`, `frequency_penalty` or `logprobs` only when they are configured to.
+- **A request is refused with `not supported by FNFL`.** Remove the named field or adjust its value to the supported range.
 - **A request is refused with `grammar and JSON-schema constrained output are not supported by FNFL`.** The client asked for structured output. Turn off its structured-output or JSON mode.
 
 - **`llama-server` dies at exec with `libgomp.so.1: cannot open shared object file`.** The host vision encoder links the imported ggml CPU archive, which is static but built with OpenMP. Install `libgomp1` in the runtime image.

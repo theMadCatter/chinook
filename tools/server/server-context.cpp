@@ -128,14 +128,15 @@ struct server_slot {
     int64_t pc_dump_until_us = 0; // TU: ... at most until then (skipped after)
     bool    pc_cont      = false; // TU: STARTED again for the read's next phase (sampling, headers, stats kept)
     bool    pc_retarget  = false; // TU: the read was cancelled to stop at pc_targets.front() (a coalesced arrival)
+    int32_t pc_best_skipped_ram = 0; // observability: deepest eligible RAM blob skipped due to <= n_slot_held
 
     server_slot_stats stats;
 
     // J11-M (draft telemetry): accepted count at each proposal position (merged into metrics on reset)
     std::vector<uint64_t> n_accepted_per_pos;
 
-    // J12 (adaptive depth): per-request depth histogram + transitions for MTP steps (zero when off)
-    uint64_t adaptive_d_hist[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    // J12 (adaptive depth): per-request depth histogram (1..15) + transitions for speculative steps (zero when off)
+    uint64_t adaptive_d_hist[16] = {};
     uint64_t adaptive_changes   = 0;
     int32_t  adaptive_prev_d    = 0;
 
@@ -187,6 +188,7 @@ struct server_slot {
         pc_dump_until_us = 0;
         pc_cont          = false;
         pc_retarget      = false;
+        pc_best_skipped_ram = 0;
     }
 
     // returns -1 if the generation is limitless
@@ -313,6 +315,10 @@ struct server_slot {
                     "%llu message, newline, closing and blank-line tokens forced\n", stats.think_budget,
                     (unsigned long long) stats.n_think, (unsigned long long) stats.n_think_extra,
                     (unsigned long long) stats.n_think_forced);
+        } else if (stats.n_think_forced > 0) {
+            SLT_INF(*this, "reasoning loop break: %llu reasoning tokens counted, %llu message, newline, closing and "
+                    "blank-line tokens forced\n", (unsigned long long) stats.n_think,
+                    (unsigned long long) stats.n_think_forced);
         }
     }
 
@@ -406,6 +412,8 @@ public:
         return tu_props;
     }
 
+public:
+    fnfl_engine * get_engine() const { return engine; }
 private:
     // note: accessing these fields outside of this class is not thread-safe
     // use server_context methods instead
@@ -451,12 +459,14 @@ private:
     // Every site runs on the task thread (the init-time reset fires it with an empty prompt, and it skips);
     // the dump's copy costs what a checkpoint save costs (w158: ~1.9 s per 105k), inline, between tasks.
     struct fnfl_pc_entry {
-        std::vector<uint8_t> blob;   // fnfl_state_dump's bytes, state exactly at tokens.size()
+        std::shared_ptr<const std::vector<uint8_t>> blob; // fnfl_state_dump's bytes, shared zero-copy with async NVMe writer
         llama_tokens         tokens; // the prompt they belong to (kept for the prefix match)
         int64_t              t_last  = 0;
     };
     std::vector<fnfl_pc_entry> fnfl_pc;
-    int64_t fnfl_pc_bytes = 0; // the blobs' sum, against cache_ram_mib
+    int64_t                    fnfl_pc_bytes = 0; // the blobs' sum, against cache_ram_mib
+    fnfl_pc_store *            pc_store      = nullptr; // opt-in same-host NVMe cartridge store (--fnfl-pc-dir)
+    uint64_t                   pc_model_fp   = 0;
 
     // the budget (MiB; -1: no limit; 0: disabled even with the flag)
     int64_t fnfl_pc_budget() const {
@@ -473,7 +483,7 @@ private:
                     oldest = i;
                 }
             }
-            fnfl_pc_bytes -= int64_t(fnfl_pc[oldest].blob.size());
+            fnfl_pc_bytes -= int64_t(fnfl_pc[oldest].blob->size());
             SRV_INF("fnfl-pc (%s): budget over, dropped a %zu-token entry, %lld MiB held\n", why,
                     fnfl_pc[oldest].tokens.size(), (long long) (fnfl_pc_bytes / (1024 * 1024)));
             fnfl_pc.erase(fnfl_pc.begin() + oldest);
@@ -505,14 +515,26 @@ private:
             SRV_INF("fnfl-pc (%s, slot %d): no blob (%s)\n", why, slot.id, err.c_str());
             return false;
         }
-        const int64_t budget = fnfl_pc_budget();
-        if (budget >= 0 && bytes > budget) {
+        const int64_t  budget       = fnfl_pc_budget();
+        const bool     keep_in_ram  = budget < 0 || bytes <= budget;
+        const uint64_t disk_quota   = params_base.fnfl.prompt_cache_disk_gb > 0
+                                          ? uint64_t(params_base.fnfl.prompt_cache_disk_gb) << 30
+                                          : 0;
+        const bool     keep_on_disk = pc_store != nullptr &&
+                                      (disk_quota == 0 || uint64_t(bytes) + 4096ull <= disk_quota);
+        if (!keep_in_ram && !keep_on_disk) {
             SRV_INF("fnfl-pc (%s, slot %d): %lld MiB alone exceeds the budget, not kept\n", why, slot.id,
                     (long long) (bytes / (1024 * 1024)));
             return false;
         }
-        fnfl_pc_entry e;
-        e.blob.resize((size_t) bytes);
+        const uint64_t pfx_hash = keep_on_disk ? fnfl_prompt_key(tokens.data(), held) : 0;
+        if (!keep_in_ram && keep_on_disk) {
+            std::string pre_err;
+            if (!fnfl_pc_store_would_accept(pc_store, pfx_hash, held, bytes, pre_err)) {
+                return false; // already on disk (LRU touched) or bounded async write queue full; skip GPU dump
+            }
+        }
+        auto blob_buf = std::make_shared<std::vector<uint8_t>>((size_t) bytes);
         // timed because what PC1 now asks of the dump is a money question: the state of a 200k-token
         // conversation is ~4.4 GiB crossing the bus, and w162-p1c could not say what that costs - the
         // only numbers on hand were whole-turn walls, which were not comparable (one arm stopped at
@@ -520,7 +542,7 @@ private:
         // got written down and taken back again (record 9d305ed). So the dump reports its own time,
         // beside the byte count that produced it.
         const int64_t     t_dump0 = ggml_time_us();
-        const fnfl_status st_dump = fnfl_state_dump(engine, slot.id, e.blob.data(), bytes, err);
+        const fnfl_status st_dump = fnfl_state_dump(engine, slot.id, blob_buf->data(), bytes, err);
         if (st_out != nullptr) {
             *st_out = st_dump;
         }
@@ -528,13 +550,32 @@ private:
             SRV_INF("fnfl-pc (%s, slot %d): dump failed (%s)\n", why, slot.id, err.c_str());
             return false;
         }
+        const double dump_ms = (ggml_time_us() - t_dump0) / 1000.0;
+        metrics.fnfl_pc.n_dumps++;
+        metrics.fnfl_pc.dump_bytes += uint64_t(bytes);
+
+        std::shared_ptr<const std::vector<uint8_t>> blob = std::move(blob_buf);
+        if (keep_on_disk) {
+            std::string derr;
+            if (!fnfl_pc_store_put_async(pc_store, pfx_hash, held, blob, derr)) {
+                SRV_INF("fnfl-pc-disk (%s, slot %d): skipped persist of %d tokens (%s)\n",
+                        why, slot.id, held, derr.c_str());
+            }
+        }
+        if (!keep_in_ram) {
+            SRV_INF("fnfl-pc (%s, slot %d): queued %d tokens (%lld bytes) for NVMe (RAM budget %lld MiB), dump %.1f ms\n",
+                    why, slot.id, held, (long long) bytes, (long long) (budget / (1024 * 1024)), dump_ms);
+            return false; // not held in RAM (disk-only persist)
+        }
+        fnfl_pc_entry e;
+        e.blob = std::move(blob);
         e.tokens.assign(tokens.begin(), tokens.begin() + (size_t) held);
         e.t_last = ggml_time_us();
         for (fnfl_pc_entry & x : fnfl_pc) { // the same prompt again replaces its entry
             if (x.tokens == e.tokens) {
-                fnfl_pc_bytes -= int64_t(x.blob.size());
+                fnfl_pc_bytes -= int64_t(x.blob->size());
                 x.blob = std::move(e.blob);
-                fnfl_pc_bytes += int64_t(x.blob.size());
+                fnfl_pc_bytes += int64_t(x.blob->size());
                 x.t_last     = e.t_last;
                 fnfl_pc_evict(why);
                 return true;
@@ -545,7 +586,7 @@ private:
         fnfl_pc.push_back(std::move(e));
         SRV_INF("fnfl-pc (%s, slot %d): kept %zu tokens (%lld bytes), %zu entries, %lld MiB, dump %.1f ms\n",
                 why, slot.id, n_kept, (long long) bytes, fnfl_pc.size(),
-                (long long) (fnfl_pc_bytes / (1024 * 1024)), (ggml_time_us() - t_dump0) / 1000.0);
+                (long long) (fnfl_pc_bytes / (1024 * 1024)), dump_ms);
         fnfl_pc_evict(why);
         return true;
     }
@@ -554,7 +595,8 @@ private:
     // already cover in place; adoption is the engine's job from there (begin's own prefix-hash check is
     // the final arbiter), so a failure only costs the full prefill
     void fnfl_pc_adopt(server_slot & slot) {
-        if (!params_base.fnfl.prompt_cache || engine == nullptr || !slot.task) {
+        slot.pc_best_skipped_ram = 0;
+        if (!params_base.fnfl.prompt_cache || engine == nullptr || !slot.task || !slot.task->params.cache_prompt) {
             return;
         }
         const llama_tokens & task_tokens = slot.task->tokens.get_tokens();
@@ -563,36 +605,78 @@ private:
         }
         const size_t n_slot_held =
             slot.prompt.tokens.get_common_prefix(slot.task->tokens); // what the slot already answers for
+        int64_t max_text_prefix = (int64_t) task_tokens.size();
+        for (const auto & im : slot.task->images) {
+            if (im.first >= 0 && im.first < max_text_prefix) {
+                max_text_prefix = im.first;
+            }
+        }
         size_t pick = fnfl_pc.size(); // deepest wins; ties keep the earlier entry (deterministic)
         for (size_t i = 0; i < fnfl_pc.size(); i++) {
             const llama_tokens & e = fnfl_pc[i].tokens;
             if (e.empty() || e.size() >= task_tokens.size() || server_common_prefix(e, task_tokens) != e.size()) {
                 continue; // not a strict prefix of the task's prompt
             }
-            if (e.size() <= n_slot_held) {
-                continue; // the slot itself already carries it; the engine resumes in place
-            }
-            bool crosses_image = false;
-            for (const auto & im : slot.task->images) {
-                if (im.first < (int64_t) e.size()) {
-                    crosses_image = true;
-                    break;
-                }
-            }
-            if (crosses_image) {
+            if ((int64_t) e.size() > max_text_prefix) {
                 continue; // text-only state blobs cannot cover an image span (images after e.size() still adopt cleanly)
+            }
+            if (e.size() <= n_slot_held) {
+                metrics.fnfl_pc.ram_skipped_eligible++;
+                if ((int32_t) e.size() > slot.pc_best_skipped_ram) {
+                    slot.pc_best_skipped_ram = (int32_t) e.size();
+                }
+                continue; // the slot itself already carries it; the engine resumes in place
             }
             if (pick == fnfl_pc.size() || e.size() > fnfl_pc[pick].tokens.size()) {
                 pick = i;
             }
         }
+        const int64_t best_ram_n = pick < fnfl_pc.size() ? (int64_t) fnfl_pc[pick].tokens.size() : 0;
+
+        // Opt-in same-host NVMe persistence: try disk if it holds a strictly deeper verified prefix than
+        // both the slot and RAM. If disk misses or fails adoption, fall through cleanly to RAM (if any).
+        if (pc_store != nullptr) {
+            const int64_t min_disk_n = std::max<int64_t>((int64_t) n_slot_held, best_ram_n);
+            const int64_t max_disk_n = std::min<int64_t>((int64_t) task_tokens.size() - 1, max_text_prefix);
+            if (max_disk_n > min_disk_n) {
+                int64_t     disk_bytes = 0;
+                double      verify_ms  = 0.0;
+                double      adopt_ms   = 0.0;
+                std::string derr;
+                const int64_t n_disk = fnfl_pc_store_adopt_best(
+                    pc_store, engine, slot.id, task_tokens.data(), (int64_t) task_tokens.size(),
+                    min_disk_n, max_disk_n, disk_bytes, verify_ms, adopt_ms, derr);
+                if (n_disk > 0) {
+                    llama_tokens pfx(task_tokens.begin(), task_tokens.begin() + (size_t) n_disk);
+                    slot.prompt.tokens = server_tokens(pfx);
+                    slot.answers.clear();
+                    slot.tu_prefix           = (int32_t) n_disk;
+                    slot.pc_best_skipped_ram = 0;
+                    metrics.fnfl_pc.disk_adopts++;
+                    metrics.fnfl_pc.disk_adopt_tokens += uint64_t(n_disk);
+                    metrics.fnfl_pc.disk_upload_bytes += uint64_t(disk_bytes);
+                    SRV_INF("fnfl-pc-disk (slot %d): adopted %lld of %zu task tokens (verify %.1f ms, adopt %.1f ms, "
+                            "%lld MiB uploaded); the engine resumes from there\n",
+                            slot.id, (long long) n_disk, task_tokens.size(), verify_ms, adopt_ms,
+                            (long long) (disk_bytes / (1024 * 1024)));
+                    return;
+                }
+                if (n_disk == 0) {
+                    metrics.fnfl_pc.disk_misses++;
+                }
+                if (!derr.empty()) {
+                    SRV_INF("fnfl-pc-disk (slot %d): disk adopt fallback (%s)\n", slot.id, derr.c_str());
+                }
+            }
+        }
+
         if (pick == fnfl_pc.size()) {
             return;
         }
         std::string       err;
         const llama_tokens & pfx = fnfl_pc[pick].tokens; // the tokens the blob's rows stand for
         const int64_t          t_adopt0 = ggml_time_us(); // the same money question, other direction
-        if (fnfl_state_adopt(engine, slot.id, fnfl_pc[pick].blob.data(), (int64_t) fnfl_pc[pick].blob.size(),
+        if (fnfl_state_adopt(engine, slot.id, fnfl_pc[pick].blob->data(), (int64_t) fnfl_pc[pick].blob->size(),
                               pfx.data(), (int64_t) pfx.size(), err) != FNFL_OK) {
             SRV_INF("fnfl-pc (slot %d): adopting %zu tokens failed (%s); full prefill follows\n", slot.id,
                     fnfl_pc[pick].tokens.size(), err.c_str());
@@ -608,10 +692,14 @@ private:
         // (prompt_clear's pairing is the precedent): BG1 has nothing to splice here, exactly as before.
         slot.prompt.tokens = server_tokens(pfx);
         slot.answers.clear();
-        slot.tu_prefix     = (int32_t) pfx.size(); // computed at launch from the prompt this replaced
+        slot.tu_prefix           = (int32_t) pfx.size(); // computed at launch from the prompt this replaced
+        slot.pc_best_skipped_ram = 0;
+        metrics.fnfl_pc.ram_adopts++;
+        metrics.fnfl_pc.ram_adopt_tokens += uint64_t(pfx.size());
+        metrics.fnfl_pc.ram_upload_bytes += uint64_t(fnfl_pc[pick].blob->size());
         SRV_INF("fnfl-pc (slot %d): adopted %zu of %zu task tokens in %.1f ms (%lld MiB uploaded); "
                 "the engine resumes from there\n", slot.id, fnfl_pc[pick].tokens.size(), task_tokens.size(),
-                (ggml_time_us() - t_adopt0) / 1000.0, (long long) (fnfl_pc[pick].blob.size() / (1024 * 1024)));
+                (ggml_time_us() - t_adopt0) / 1000.0, (long long) (fnfl_pc[pick].blob->size() / (1024 * 1024)));
     }
 
     // PCK1: shared-prefix checkpoints (CHINOOK_PREFIX_CHECKPOINTS) and in-flight shared-prefix coalescing
@@ -651,6 +739,38 @@ private:
             const char * v = getenv(name);
             return v == nullptr || (std::strcmp(v, "0") != 0 && std::strcmp(v, "off") != 0 && std::strcmp(v, "false") != 0);
         };
+        if (pc_store != nullptr) {
+            fnfl_pc_store_close(pc_store);
+            pc_store    = nullptr;
+            pc_model_fp = 0;
+        }
+        if (!params_base.fnfl.prompt_cache_dir.empty() && engine != nullptr) {
+            uint8_t fp_bytes[32] = {};
+            if (!fnfl_state_fingerprint(engine, fp_bytes, &pc_model_fp) || pc_model_fp == 0) {
+                SRV_WRN("fnfl-pc-disk: disabled for %s (engine does not support fingerprinted FSB1 state blobs)\n",
+                        params_base.fnfl.prompt_cache_dir.c_str());
+            } else {
+                const uint64_t quota_bytes = params_base.fnfl.prompt_cache_disk_gb > 0
+                                                 ? uint64_t(params_base.fnfl.prompt_cache_disk_gb) << 30
+                                                 : 0;
+                const bool     durable     = env_on("CHINOOK_PC_DISK_SYNC");
+                std::string    derr;
+                pc_store = fnfl_pc_store_open(params_base.fnfl.prompt_cache_dir.c_str(), quota_bytes,
+                                              pc_model_fp, durable, derr);
+                if (pc_store == nullptr) {
+                    SRV_WRN("fnfl-pc-disk: disabled (%s)\n", derr.c_str());
+                } else {
+                    fnfl_pc_store_stats st;
+                    fnfl_pc_store_stats_get(pc_store, st);
+                    SRV_INF("fnfl-pc-disk: enabled at %s (quota %d GiB, durable %s, fp %016llx, "
+                            "%lld entries, %lld MiB on disk, %lld quarantined, %lld stale tmp removed)\n",
+                            params_base.fnfl.prompt_cache_dir.c_str(), params_base.fnfl.prompt_cache_disk_gb,
+                            durable ? "on" : "off", (unsigned long long) pc_model_fp,
+                            (long long) st.entries, (long long) (st.used_bytes / (1024 * 1024)),
+                            (long long) st.n_quarantined, (long long) st.n_tmp_removed);
+                }
+            }
+        }
         const bool base = params_base.fnfl.prompt_cache && engine != nullptr && fnfl_pc_budget() != 0 &&
                           !fnfl_is_split(engine);
         pc_ckpt_on     = base && env_on("CHINOOK_PREFIX_CHECKPOINTS");
@@ -800,7 +920,7 @@ private:
         const fnfl_pc_entry * e = ok ? pc_entry_at(t, (size_t) at) : nullptr;
         if (e != nullptr) {
             SRV_INF("fnfl_pc: shared-prefix checkpoint at %zu tokens (slot %d, %.1f ms, %lld MiB)\n", (size_t) at,
-                    slot.id, (ggml_time_us() - t0) / 1000.0, (long long) (e->blob.size() / (1024 * 1024)));
+                    slot.id, (ggml_time_us() - t0) / 1000.0, (long long) (e->blob->size() / (1024 * 1024)));
         }
     }
 
@@ -1041,6 +1161,13 @@ private:
     bool sleeping = false;
 
     void destroy() {
+        if (pc_store != nullptr) {
+            fnfl_pc_store_close(pc_store);
+            pc_store    = nullptr;
+            pc_model_fp = 0;
+        }
+        metrics.fnfl_pc.disk_active = false;
+
         fnfl_release(engine);
         engine = nullptr;
 
@@ -1085,8 +1212,8 @@ private:
         } else if (!params.mmproj.url.empty()) {
             // VIS1 Stage B: --mmproj PATH is FNFL's projector (the engine refuses any other at load)
             what = "a downloaded projector (--mmproj-url; give --mmproj PATH)";
-        } else if (!params.lora_adapters.empty()) {
-            what = "LoRA adapters (--lora)";
+        } else if (params.lora_init_without_apply) {
+            what = "deferred LoRA activations (--lora-init-without-apply; Chinook merges --lora at load time)";
         }
         if (!what.empty()) {
             SRV_ERR("%s are not supported by FNFL\n", what.c_str());
@@ -1133,15 +1260,23 @@ private:
         fnfl_load_params lp;
         lp.model_path = params_base.model.path;
         lp.draft_path = params_base.speculative.draft.mparams.path;
+        lp.lora_adapters.reserve(params_base.lora_adapters.size());
+        for (const auto & la : params_base.lora_adapters) {
+            lp.lora_adapters.push_back({la.path, la.scale});
+        }
         lp.n_ctx      = params_base.n_ctx;
         lp.n_parallel = params_base.n_parallel;
         lp.n_batch    = params_base.n_batch;
         lp.n_ubatch   = params_base.n_ubatch;
         // TK1: the engine launches with the server's sampling arguments
-        lp.temperature = params_base.sampling.temp;
-        lp.top_k       = params_base.sampling.top_k;
-        lp.top_p       = params_base.sampling.top_p;
-        lp.min_p       = params_base.sampling.min_p;
+        lp.temperature     = params_base.sampling.temp;
+        lp.top_k           = params_base.sampling.top_k;
+        lp.top_p           = params_base.sampling.top_p;
+        lp.min_p           = params_base.sampling.min_p;
+        lp.penalty_last_n  = params_base.sampling.penalty_last_n;
+        lp.penalty_repeat  = params_base.sampling.penalty_repeat;
+        lp.penalty_freq    = params_base.sampling.penalty_freq;
+        lp.penalty_present = params_base.sampling.penalty_present;
         // SV1: every end-of-generation token of the vocabulary ends generation in the engine
         std::string eog_list;
         for (const auto & b : params_base.sampling.logit_bias_eog) {
@@ -1150,10 +1285,16 @@ private:
         }
         lp.config.draft_subset   = params_base.fnfl.draft_subset;
         lp.config.ple_table      = params_base.fnfl.ple_table;
+        lp.config.ple_gguf       = params_base.fnfl.ple_gguf;
         lp.config.ple_warm       = params_base.fnfl.ple_warm;
         lp.config.spec_d            = params_base.fnfl.spec_d;
         lp.config.spec_d_explicit   = params_base.fnfl.spec_d_explicit;  // Chinook autoconfig
-        lp.config.adaptive_d        = params_base.fnfl.adaptive_d;
+        lp.config.spec_draft_n_max  = params_base.fnfl.spec_draft_n_max;
+        lp.config.adaptive_d          = params_base.fnfl.adaptive_d;
+        lp.config.adaptive_d_explicit = params_base.fnfl.adaptive_d_explicit;
+        lp.config.n_parallel_auto     = params_base.fnfl.n_parallel_auto;
+        lp.config.deterministic       = params_base.fnfl.deterministic;
+        lp.config.route_norm_k        = params_base.fnfl.route_norm_k;
         lp.config.adaptive_window   = params_base.fnfl.adaptive_window;
         lp.config.adaptive_cooldown = params_base.fnfl.adaptive_cooldown;
         lp.config.adaptive_margin   = params_base.fnfl.adaptive_margin;
@@ -1162,6 +1303,12 @@ private:
         lp.config.dflash2_tau       = params_base.fnfl.dflash2_tau;
         lp.config.mtp_tau           = params_base.fnfl.mtp_tau;
         lp.config.dflash2_retrieve  = params_base.fnfl.dflash2_retrieve;
+        lp.config.dflash2_far_cap   = params_base.fnfl.dflash2_far_cap;
+        lp.config.rope_scale        = params_base.fnfl.rope_scale;
+        lp.config.rope_factor       = params_base.fnfl.rope_factor;
+        lp.config.rope_orig_ctx     = params_base.fnfl.rope_orig_ctx;
+        lp.config.rope_dca_chunk    = params_base.fnfl.rope_dca_chunk;
+        lp.config.rope_dca_local    = params_base.fnfl.rope_dca_local;
         lp.config.hybrid            = params_base.fnfl.hybrid;
         lp.config.small_read_rows     = params_base.fnfl.small_read_rows;  // MUP1
         lp.config.draft_attention = params_base.fnfl.draft_attention;
@@ -1169,6 +1316,17 @@ private:
         lp.config.hc_packed       = params_base.fnfl.hc_packed;
         lp.config.hc_route        = params_base.fnfl.hc_route;
         lp.config.lookup          = params_base.fnfl.lookup;
+        lp.config.symbolic_draft  = params_base.fnfl.symbolic_draft;
+        {
+            const llama_vocab * const v = vocab;
+            lp.tokenizer.token_to_piece = [v](int32_t tok) -> std::string {
+                return common_token_to_piece(v, static_cast<llama_token>(tok), false);
+            };
+            lp.tokenizer.encode = [v](const std::string & text) -> std::vector<int32_t> {
+                std::vector<llama_token> toks = common_tokenize(v, text, false, false);
+                return std::vector<int32_t>(toks.begin(), toks.end());
+            };
+        }
         lp.config.graph_copy_skip = params_base.fnfl.graph_copy_skip;
         lp.config.prompt_graphs   = params_base.fnfl.prompt_graphs;
         lp.config.hc_up_staged    = params_base.fnfl.hc_up_staged;
@@ -1187,6 +1345,7 @@ private:
         lp.config.vision_host_slice   = params_base.fnfl.vision_host_slice;        // VISH: blocks per read step
         lp.config.vision_host_cpus    = params_base.fnfl.vision_host_cpus;         // VISH: cores to confine them to
         lp.config.vision_host_f16     = params_base.fnfl.vision_host_f16;          // VISH: half-width weights
+        lp.config.vision_host_cache_mb = params_base.fnfl.vision_host_cache_mb;    // VISH: host embedding LRU cache
         lp.config.device_cap_mib  = params_base.fnfl.device_cap_mib;
         lp.config.expert_profile      = params_base.fnfl.expert_profile;
         lp.config.expert_profile_save = params_base.fnfl.expert_profile_save;
@@ -1194,6 +1353,9 @@ private:
         lp.config.settings            = params_base.fnfl.settings; // ME3
         lp.config.expert_reserve_mib  = params_base.fnfl.expert_reserve_mib;
         lp.config.kv_format           = params_base.fnfl.kv_format; // KV8
+        if (params_base.cache_type_k != GGML_TYPE_F16) {
+            lp.config.cache_type_k = ggml_type_name(params_base.cache_type_k);
+        }
         lp.config.split_layer         = params_base.fnfl.split_layer;  // TTTS1
         lp.config.split_addr          = params_base.fnfl.split_addr;
         lp.config.split_port          = params_base.fnfl.split_port;
@@ -1202,6 +1364,8 @@ private:
         lp.config.mmproj              = params_base.mmproj.path;  // VIS1 Stage B
         lp.config.host_embd           = params_base.fnfl.host_embd;      // Chinook: qwen35 host token_embd
         lp.config.no_autoconfig       = params_base.fnfl.no_autoconfig;  // Chinook: --fnfl-no-autoconfig
+        lp.config.qsa_cert            = params_base.fnfl.qsa_cert;       // Chinook: --fnfl-qsa-cert
+        lp.config.prompt_chunk_rows   = params_base.fnfl.prompt_chunk_rows; // Chinook: --fnfl-prompt-chunk
         SRV_INF("FNFL end-of-generation IDs: %s\n", eog_list.c_str());
 
         std::string err;
@@ -1212,6 +1376,11 @@ private:
         }
 
         report_load_progress(1.0f);
+
+        if (model_meta.n_slots > 0 && model_meta.n_slots != params_base.n_parallel) {
+            SRV_INF("FNFL autoconfig adjusted n_slots from %d to %d\n", params_base.n_parallel, model_meta.n_slots);
+            params_base.n_parallel = model_meta.n_slots;
+        }
 
         n_ctx_slot_val = model_meta.n_ctx_slot;
         if (params_base.kv_unified_per_slot > 0) {
@@ -1413,8 +1582,21 @@ private:
                 /* reasoning_budget      */ params_base.sampling.reasoning_budget_tokens,
                 /* reasoning_budget_msg  */ params_base.sampling.reasoning_budget_message,
                 /* force_pure_content    */ params_base.force_pure_content_parser,
-                /* allow_image           */ fnfl_vision(engine)  // VIS1 Stage B
+                /* allow_image           */ fnfl_vision(engine), // VIS1 Stage B
+                /* max_images            */ params_base.fnfl.max_images
             };
+
+            if (chat_params.allow_image &&
+                (params_base.fnfl.max_images != max_request_images || params_base.fnfl.max_image_body_mb > 0)) {
+                if (has_image_body_override(!params_base.mmproj.path.empty(), params_base.fnfl.max_images, params_base.fnfl.max_image_body_mb)) {
+                    SRV_INF("FNFL vision request limits: --fnfl-max-images %d, HTTP body limit %.1f MiB\n",
+                            chat_params.max_images,
+                            double(resolve_image_body_bytes(params_base.fnfl.max_images, params_base.fnfl.max_image_body_mb)) / (1024.0 * 1024.0));
+                } else {
+                    SRV_INF("FNFL vision request limits: --fnfl-max-images %d, HTTP body limit default (httplib)\n",
+                            chat_params.max_images);
+                }
+            }
 
             {
                 auto caps = common_chat_templates_get_caps(chat_params.tmpls.get());
@@ -1501,9 +1683,10 @@ private:
         SRV_INF("thinking budget: a forced close is a newline [%s], the closing sequence, then a blank line [%s], as "
                 "the model writes its own; the newline is reasoning, reserved inside the budget\n",
                 str(think_lead).c_str(), str(think_tail).c_str());
-        if (params_base.sampling.reasoning_budget_tokens >= 0 && think_close.empty()) {
-            SRV_ERR("--reasoning-budget %d needs the model's reasoning closing sequence; the chat template has none\n",
-                    params_base.sampling.reasoning_budget_tokens);
+        if ((params_base.sampling.reasoning_budget_tokens >= 0 || params_base.sampling.reasoning_loop_detect) &&
+            think_close.empty()) {
+            SRV_ERR("%s", "--reasoning-budget / --reasoning-loop-detect needs the model's reasoning closing sequence; "
+                          "the chat template has none\n");
             return false;
         }
         think_utf8 = think_utf8_table(vocab, params_base.special, fnfl_think_utf8_entry);
@@ -1523,8 +1706,9 @@ private:
         const common_params_sampling & sp = slot.task->params.sampling;
         const task_response_type       rt = slot.task->params.res_type;
         slot.think_hide.reset(think_close, rt != TASK_RESPONSE_TYPE_NONE && rt != TASK_RESPONSE_TYPE_OAI_CMPL);
-        fs.reasoning_budget = sp.reasoning_budget_tokens;
-        if (fs.reasoning_budget < 0 && think_close.empty()) {
+        fs.reasoning_budget      = sp.reasoning_budget_tokens;
+        fs.reasoning_loop_detect = sp.reasoning_loop_detect;
+        if (fs.reasoning_budget < 0 && !fs.reasoning_loop_detect && think_close.empty()) {
             return;
         }
         fs.think_open  = think_open;
@@ -1533,7 +1717,7 @@ private:
         std::vector<std::vector<int32_t>> all = think_ends;
         all.push_back(think_close);
         fs.think_open_at_start = prompt_opens_reasoning(slot.task->tokens.get_tokens(), think_open, all);
-        if (fs.reasoning_budget < 0) {
+        if (fs.reasoning_budget < 0 && !fs.reasoning_loop_detect) {
             return;
         }
         fs.think_utf8 = think_utf8;
@@ -1648,18 +1832,9 @@ private:
     std::string fnfl_refused(const task_params & p) const {
         const common_params_sampling & s = p.sampling;
         std::vector<std::string> v;
-        if (s.temp > 0.0f && (s.top_k <= 0 || s.top_k > 256)) {
+        if (!model_meta.full_vocab_sampling && s.temp > 0.0f && (s.top_k <= 0 || s.top_k > 256)) {
             v.push_back("top_k " + std::to_string(s.top_k) + " (at temperature > 0 FNFL serves top-k 1 .. 256: the "
                         "full-vocabulary pick is not built)");
-        }
-        if (s.penalty_repeat != 1.0f) {
-            v.push_back("repeat_penalty");
-        }
-        if (s.penalty_freq != 0.0f) {
-            v.push_back("frequency_penalty");
-        }
-        if (s.penalty_present != 0.0f) {
-            v.push_back("presence_penalty");
         }
         const size_t n_eog_bias = s.ignore_eos ? params_base.sampling.logit_bias_eog.size() : 0;
         if (s.logit_bias.size() > n_eog_bias) {
@@ -1763,6 +1938,15 @@ private:
         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
 
         splice_answers(slot, task);
+
+        // PC1: a diverged task will wipe this idle slot's engine state at begin; snapshot it
+        // first unless the task extends it (checked after validation and splice_answers)
+        if (params_base.fnfl.prompt_cache && !slot.prompt.tokens.empty()
+                && fnfl_slot_held(engine, slot.id) > 0) {
+            if (slot.prompt.tokens.get_common_prefix(task.tokens) < slot.prompt.tokens.size()) {
+                fnfl_pc_dump(slot, "evict");
+            }
+        }
 
         slot.task  = std::make_unique<const server_task>(std::move(task));
         slot.state = SLOT_STATE_STARTED;
@@ -1893,7 +2077,7 @@ private:
         for (const auto & im : task.images) {
             const int64_t cell = im.first;
             if (cell < 0 || cell >= static_cast<int64_t>(out.size()) ||
-                out[static_cast<size_t>(cell)] != fnfl_image_token()) {
+                out[static_cast<size_t>(cell)] != fnfl_engine_image_token(engine)) {
                 SLT_ERR(slot, "BG2: after %zu splice(s) the prompt has %zu tokens and image %lld's cell %lld %s\n",
                         shifts.size(), out.size(), static_cast<long long>(&im - task.images.data()),
                         static_cast<long long>(cell),
@@ -1925,7 +2109,24 @@ private:
     // the log: what the slot kept, where the engine's read starts (the restored checkpoint; -1: not known, the read
     // ended early) and an FNV-1a hash of the first 16 new tokens (their int32 values, low byte first)
     void log_admission(server_slot & slot, int32_t n_kept, int32_t from, int32_t n_read, const llama_token * fresh,
-                       int32_t n_fresh) {
+                       int32_t n_fresh, bool is_cont = false) {
+        if (!is_cont) {
+            metrics.fnfl_pc.n_admissions++;
+            if (n_kept > 0) {
+                metrics.fnfl_pc.token_lcp_tokens += uint64_t(n_kept);
+            }
+            if (from > 0) {
+                metrics.fnfl_pc.restored_ckpt_tokens += uint64_t(from);
+            }
+            const int32_t skipped_ram = std::exchange(slot.pc_best_skipped_ram, 0);
+            if (from >= 0 && skipped_ram > from) {
+                metrics.fnfl_pc.ram_skipped_above_ckpt++;
+                metrics.fnfl_pc.ram_skipped_above_ckpt_tokens += uint64_t(skipped_ram - from);
+            }
+        }
+        if (n_read > 0) {
+            metrics.fnfl_pc.processed_tokens += uint64_t(n_read);
+        }
         const int32_t n_hash = std::min<int32_t>(n_fresh, 16);
         uint64_t      h      = 1469598103934665603ull;
         for (int32_t i = 0; i < n_hash; ++i) {
@@ -2282,16 +2483,6 @@ private:
                         break;
                     }
 
-                    // PC1: a diverged task will wipe this idle slot's engine state at begin; snapshot it
-                    // first unless the task extends it (an extension keeps the state where it is)
-                    if (params_base.fnfl.prompt_cache && !slot->prompt.tokens.empty()
-                            && fnfl_slot_held(engine, slot->id) > 0) {
-                        if (slot->prompt.tokens.get_common_prefix(task.tokens)
-                                < slot->prompt.tokens.size()) { // a divergence wipes the slot's state at begin
-                            fnfl_pc_dump(*slot, "evict");
-                        }
-                    }
-
                     if (!launch_slot_with_task(*slot, std::move(task))) {
                         SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
                         break; // drop the task
@@ -2369,6 +2560,22 @@ private:
                     res->n_processing_slots  = n_processing_slots;
                     res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
                     res->n_task_ids          = queue_tasks.ids_drawn();
+                    if (pc_store != nullptr) {
+                        fnfl_pc_store_stats dst;
+                        if (fnfl_pc_store_stats_get(pc_store, dst)) {
+                            metrics.fnfl_pc.disk_active        = true;
+                            metrics.fnfl_pc.disk_entries       = uint64_t(std::max<int64_t>(0, dst.entries));
+                            metrics.fnfl_pc.disk_used_bytes    = dst.used_bytes;
+                            metrics.fnfl_pc.disk_quota_bytes   = dst.quota_bytes;
+                            metrics.fnfl_pc.disk_puts          = uint64_t(std::max<int64_t>(0, dst.n_put));
+                            metrics.fnfl_pc.disk_evictions     = uint64_t(std::max<int64_t>(0, dst.n_evicted));
+                            metrics.fnfl_pc.disk_quarantined   = uint64_t(std::max<int64_t>(0, dst.n_quarantined));
+                            metrics.fnfl_pc.disk_write_dropped = uint64_t(std::max<int64_t>(0, dst.n_write_dropped));
+                            metrics.fnfl_pc.disk_write_errors  = uint64_t(std::max<int64_t>(0, dst.n_write_errors));
+                        }
+                    } else {
+                        metrics.fnfl_pc.disk_active = false;
+                    }
                     res->metrics             = metrics;
 
                     if (task.metrics_reset_bucket) {
@@ -2394,7 +2601,7 @@ private:
                         json js = slot.to_json(slots_debug == 0);
                         if (engine != nullptr) {
                             js["fnfl_held"] = fnfl_slot_held(engine, slot.id);
-                            if (have_pool && slot.id >= 0 && slot.id < 4) {
+                            if (have_pool && slot.id >= 0 && slot.id < (int) std::size(pool_rep.mapped)) {
                                 js["fnfl_pool_cells"] = (int64_t) pool_rep.mapped[slot.id] * pool_rep.page_cells;
                             }
                         }
@@ -2509,11 +2716,15 @@ private:
             fnfl_sampling fs;
             fs.seed        = sp.seed == LLAMA_DEFAULT_SEED ? (uint64_t(std::random_device{}()) << 32) | std::random_device{}()
                                                            : uint64_t(sp.seed);
-            fs.temperature = sp.temp;
-            fs.top_k       = sp.top_k;
-            fs.top_p       = sp.top_p;
-            fs.min_p       = sp.min_p;
-            fs.max_tokens  = slot.n_predict_max;
+            fs.temperature     = sp.temp;
+            fs.top_k           = sp.top_k;
+            fs.top_p           = sp.top_p;
+            fs.min_p           = sp.min_p;
+            fs.penalty_last_n  = sp.penalty_last_n;
+            fs.penalty_repeat  = sp.penalty_repeat;
+            fs.penalty_freq    = sp.penalty_freq;
+            fs.penalty_present = sp.penalty_present;
+            fs.max_tokens      = slot.n_predict_max;
             fs.n_ctx       = slot.n_ctx;
             fs.ignore_eos  = sp.ignore_eos;
             think_sampling(slot, fs);
@@ -2656,9 +2867,21 @@ private:
             send_partial_response(slot, {}, true);
         }
 
+        finish_prompt(slot);
+    }
+
+    void finish_prompt(server_slot & slot) {
         slot.stats.n_gen = 0;
         slot.sampled     = LLAMA_TOKEN_NULL;
-        slot.state       = SLOT_STATE_GENERATING;
+        if (slot.n_predict_max == 0) {
+            // Cache-only requests retain the finished prompt and never enter decode.
+            slot.stop = STOP_TYPE_LIMIT;
+            slot.print_timings();
+            send_final_response(slot);
+            slot.release();
+            return;
+        }
+        slot.state = SLOT_STATE_GENERATING;
     }
 
     // one engine step of a generating slot: 1-5 accepted tokens (SP2)
@@ -2691,8 +2914,8 @@ private:
             for (int32_t j = 0; j < r.d; ++j) {
                 slot.n_accepted_per_pos[j] += r.a > j ? 1 : 0;
             }
-            // J12 (adaptive depth): count MTP steps only (exclude --fnfl-lookup steps whose d is fixed at 4)
-            if (params_base.fnfl.adaptive_d && !r.lookup && r.d >= 1 && r.d <= 7) {
+            // J12 (adaptive depth): count model-draft steps only (exclude --fnfl-lookup / --fnfl-symbolic-draft steps)
+            if ((params_base.fnfl.adaptive_d || model_meta.adaptive_d) && !r.lookup && !r.symbolic && r.d >= 1 && r.d <= 15) {
                 slot.adaptive_d_hist[(size_t) r.d]++;
                 if (slot.adaptive_prev_d != 0 && r.d != slot.adaptive_prev_d) {
                     slot.adaptive_changes++;
@@ -2985,11 +3208,15 @@ private:
             fnfl_sampling fs;
             fs.seed        = sp.seed == LLAMA_DEFAULT_SEED ? (uint64_t(std::random_device{}()) << 32) | std::random_device{}()
                                                            : uint64_t(sp.seed);
-            fs.temperature = sp.temp;
-            fs.top_k       = sp.top_k;
-            fs.top_p       = sp.top_p;
-            fs.min_p       = sp.min_p;
-            fs.max_tokens  = slot.n_predict_max;
+            fs.temperature     = sp.temp;
+            fs.top_k           = sp.top_k;
+            fs.top_p           = sp.top_p;
+            fs.min_p           = sp.min_p;
+            fs.penalty_last_n  = sp.penalty_last_n;
+            fs.penalty_repeat  = sp.penalty_repeat;
+            fs.penalty_freq    = sp.penalty_freq;
+            fs.penalty_present = sp.penalty_present;
+            fs.max_tokens      = slot.n_predict_max;
             fs.n_ctx       = slot.n_ctx;
             fs.ignore_eos  = sp.ignore_eos;
             think_sampling(slot, fs);
@@ -3082,7 +3309,7 @@ private:
         slot.state          = SLOT_STATE_PROCESSING_PROMPT;
         SLT_INF(slot, "read job begun: %d tokens kept, %d new, %d to process%s\n", n_past, n_new, n_processed,
                 n_end < slot.task->n_tokens() ? " (a phase, to a shared-prefix checkpoint)" : "");
-        log_admission(slot, n_past, n_end - n_processed, n_processed, all.data() + n_past, n_new);
+        log_admission(slot, n_past, n_end - n_processed, n_processed, all.data() + n_past, n_new, cont);
         return tu_admit_res::admitted;
     }
 
@@ -3414,9 +3641,7 @@ private:
         if (slot.task->params.stream && slot.task->params.return_progress) {
             send_partial_response(slot, {}, true);
         }
-        slot.stats.n_gen = 0;
-        slot.sampled     = LLAMA_TOKEN_NULL;
-        slot.state       = SLOT_STATE_GENERATING;
+        finish_prompt(slot);
     }
 
     // BG1: the client left during the read: the slot keeps the prompt's tokens the engine kept
@@ -3769,7 +3994,7 @@ private:
                 metrics.n_accepted_per_pos[i] += slot.n_accepted_per_pos[i];
             }
         }
-        for (int i = 1; i <= 7; ++i) {
+        for (int i = 1; i <= 15; ++i) {
             metrics.fnfl_adaptive_d_hist[i] += slot.adaptive_d_hist[i];
         }
         metrics.fnfl_adaptive_changes += slot.adaptive_changes;
@@ -3917,7 +4142,7 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(con
             for (size_t i = 0; i < files.size(); ++i) {
                 fnfl_image_info info;
                 std::string     err;
-                fnfl_image * im = fnfl_image_prepare(files[i].data(), files[i].size(), fnfl_image_limits(), info, err);
+                fnfl_image * im = fnfl_engine_image_prepare(ctx_server.get_engine(), files[i].data(), files[i].size(), fnfl_image_limits(), info, err);
                 if (im == nullptr) {
                     throw std::invalid_argument("image " + std::to_string(i + 1) + ": " + err);
                 }
@@ -3927,7 +4152,10 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(con
             files.clear();
             std::vector<int64_t> cells;
             inputs.emplace_back(
-                tokenize_with_images(ctx_server.vocab, prompt.get<std::string>(), grids, fnfl_image_token(), cells));
+                tokenize_with_images(ctx_server.vocab, prompt.get<std::string>(), grids,
+                                     fnfl_engine_image_token(ctx_server.get_engine()), cells,
+                                     fnfl_engine_image_start_tag(ctx_server.get_engine()),
+                                     fnfl_engine_image_end_tag(ctx_server.get_engine())));
             for (size_t i = 0; i < images.size(); ++i) {
                 images[i].first = cells[i];
             }
@@ -4256,7 +4484,7 @@ static json get_res_props(const server_context_meta & meta, const common_params 
         { "model_ftype",                 meta.model_ftype },
         { "model_path",                  meta.model_path },
         { "modalities",                  json {
-            {"vision", false},
+            {"vision", meta.chat_params.allow_image},
             {"video",  false},
             {"audio",  false},
         } },

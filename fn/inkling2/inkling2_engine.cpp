@@ -10,6 +10,8 @@
 #include "fn/inkling2/inkling2_types.h"
 #include "fn/borrowed/gguf_meta.h"
 #include "fn/runtime/think_budget.h"
+#include "fn/runtime/ngram_lookup.h"
+#include "fn/runtime/sampling_host.h"
 
 #include <algorithm>
 #include <atomic>
@@ -143,6 +145,18 @@ template <qfmt F> inline void dec32_t(const uint8_t * rw, int32_t sb, const uint
                 w[i]      = d * static_cast<float>(k_iq4nl_h[byte & 0xFu]);
                 w[16 + i] = d * static_cast<float>(k_iq4nl_h[byte >> 4]);
             }
+        }
+    } else if constexpr (F == qfmt::q5_0) {
+        // ggml's dequantize_row_q5_0 (qh by memcpy as ggml reads it; 22-byte blocks are only 2-byte aligned)
+        const uint8_t * b  = rw + static_cast<size_t>(sb) * k_q5_0_block;
+        const float     d  = f16_to_f32(ld16h(b));
+        const uint32_t  qh = ld32h(b + 2);
+        for (int i = 0; i < 16; ++i) {
+            const uint32_t byte = b[6 + i];
+            const int32_t  lo   = static_cast<int32_t>((byte & 0xFu) | (((qh >> i) & 1u) << 4)) - 16;
+            const int32_t  hi   = static_cast<int32_t>((byte >> 4) | (((qh >> (i + 16)) & 1u) << 4)) - 16;
+            w[i]                = d * static_cast<float>(lo);
+            w[16 + i]           = d * static_cast<float>(hi);
         }
     } else if constexpr (F == qfmt::q2_0) {
         const uint8_t * b = rw + static_cast<size_t>(sb >> 1) * 18;
@@ -345,6 +359,7 @@ template <class Fn> bool with_fmt_h(qfmt f, Fn && fn) {
         case qfmt::f16:     fn(std::integral_constant<qfmt, qfmt::f16>{}); return true;
         case qfmt::bf16:    fn(std::integral_constant<qfmt, qfmt::bf16>{}); return true;
         case qfmt::q4_0:    fn(std::integral_constant<qfmt, qfmt::q4_0>{}); return true;
+        case qfmt::q5_0:    fn(std::integral_constant<qfmt, qfmt::q5_0>{}); return true;
         case qfmt::q8_0:    fn(std::integral_constant<qfmt, qfmt::q8_0>{}); return true;
         case qfmt::q2_0:    fn(std::integral_constant<qfmt, qfmt::q2_0>{}); return true;
         case qfmt::q4_k:    fn(std::integral_constant<qfmt, qfmt::q4_k>{}); return true;
@@ -841,78 +856,6 @@ struct cpu_card {
     double             ms = 0.0; // CPU expert time (profile)
 };
 
-struct prob_entry {
-    int32_t id;
-    float   p;
-};
-
-// the request's sampler over the (soft-capped) logits: greedy at temperature 0, else top-k, softmax, min-p, top-p
-int32_t sample_from_logits(const float * logits, int32_t V, const fnfl_sampling & s, std::mt19937_64 & rng) {
-    if (s.temperature <= 0.0f) {
-        int32_t best = 0;
-        float   bv   = logits[0];
-        for (int32_t i = 1; i < V; ++i) {
-            if (logits[i] > bv) {
-                bv   = logits[i];
-                best = i;
-            }
-        }
-        return best;
-    }
-    const int32_t           k = (s.top_k > 0 && s.top_k < V) ? s.top_k : std::min(V, 256);
-    std::vector<prob_entry> cand(static_cast<size_t>(V));
-    for (int32_t i = 0; i < V; ++i) {
-        cand[static_cast<size_t>(i)] = {i, logits[i]};
-    }
-    auto gt = [](const prob_entry & a, const prob_entry & b) { return a.p > b.p || (a.p == b.p && a.id < b.id); };
-    std::nth_element(cand.begin(), cand.begin() + (k - 1), cand.end(), gt);
-    cand.resize(static_cast<size_t>(k));
-    std::sort(cand.begin(), cand.end(), gt);
-    const float max_l = cand[0].p;
-    const float inv_t = 1.0f / s.temperature;
-    double      sum   = 0.0;
-    for (auto & e : cand) {
-        e.p = std::exp((e.p - max_l) * inv_t);
-        sum += e.p;
-    }
-    for (auto & e : cand) {
-        e.p = static_cast<float>(e.p / sum);
-    }
-    if (s.min_p > 0.0f && cand.size() > 1) {
-        const float thresh = cand[0].p * s.min_p;
-        size_t      keep   = 1;
-        while (keep < cand.size() && cand[keep].p >= thresh) {
-            ++keep;
-        }
-        cand.resize(keep);
-    }
-    if (s.top_p > 0.0f && s.top_p < 1.0f && cand.size() > 1) {
-        float  cum  = 0.0f;
-        size_t keep = 0;
-        while (keep < cand.size()) {
-            cum += cand[keep].p;
-            ++keep;
-            if (cum >= s.top_p) {
-                break;
-            }
-        }
-        cand.resize(std::max<size_t>(1, keep));
-    }
-    double rsum = 0.0;
-    for (const auto & e : cand) {
-        rsum += e.p;
-    }
-    std::uniform_real_distribution<double> dist(0.0, rsum);
-    double                                 u = dist(rng);
-    for (const auto & e : cand) {
-        u -= e.p;
-        if (u <= 0.0) {
-            return e.id;
-        }
-    }
-    return cand.back().id;
-}
-
 constexpr uint32_t k_blob_magic   = 0x49324b56u; // "I2KV"
 constexpr uint32_t k_blob_version = 1u;
 
@@ -1137,6 +1080,8 @@ struct engine::impl {
     // the slot
     fnfl_sampling        samp;
     std::mt19937_64      rng{0};
+    fn::runtime::host_sampler sampler;
+    fn::runtime::ngram_lookup lookup;
     fn::think::tracker   think;
     std::vector<int32_t> tokens;
     int32_t              pos         = 0;  // the KV's tokens
@@ -2209,18 +2154,31 @@ struct engine::impl {
         tokens.assign(full.begin(), full.begin() + pos);
     }
 
-    void finish_prefill() {
+    bool finish_prefill() {
         take_ckpt(pos);
-        if (samp.temperature <= 0.0f) {
+        sampler.reset();
+        lookup.reset();
+        if (samp.max_tokens == 0) {
+            pending = -1;
+            bootstrap = false;
+            budget = 0;
+            return true;
+        }
+        if (samp.temperature <= 0.0f && !fn::runtime::host_penalties_active(samp)) {
             pending = cards[0].h_argmax_id[0];
         } else {
             std::vector<float> lg;
             gather_logits_row(0, lg);
-            pending = sample_from_logits(lg.data(), hp.n_vocab_out, samp, rng);
+            pending = sampler.sample(lg.data(), hp.n_vocab_out, samp, rng, tokens);
+            if (pending < 0) {
+                last_err = "inkling2: no finite candidate";
+                return false;
+            }
         }
         bootstrap          = true;
         const int32_t room = n_ctx - pos;
         budget             = samp.max_tokens >= 0 ? std::min(samp.max_tokens, room) : room;
+        return true;
     }
 
     void reset_state() {
@@ -2345,42 +2303,6 @@ struct engine::impl {
                              static_cast<double>(xc.bytes_in) / (1024.0 * 1024.0), xc.ms / s);
             }
         }
-    }
-
-    // the n-gram lookup drafter (--fnfl-lookup N): the latest earlier match of the last N tokens
-    static constexpr int32_t k_lookup_ctx_max = 32;
-    int32_t try_lookup(int32_t cur, int32_t max_d, int32_t * out, int32_t * ctx) const {
-        *ctx = 0;
-        if (lookup_n <= 0 || max_d <= 0) {
-            return 0;
-        }
-        const int32_t len  = static_cast<int32_t>(tokens.size());
-        const int32_t tail = lookup_n - 1;
-        if (len < lookup_n) {
-            return 0;
-        }
-        for (int32_t i = len - lookup_n; i >= 0; --i) {
-            bool m = tokens[static_cast<size_t>(i + tail)] == cur;
-            for (int32_t j = 0; m && j < tail; ++j) {
-                m = tokens[static_cast<size_t>(i + j)] == tokens[static_cast<size_t>(len - tail + j)];
-            }
-            if (m) {
-                int32_t got = 0;
-                for (int32_t k = 0; k < max_d && i + lookup_n + k < len; ++k) {
-                    out[got++] = tokens[static_cast<size_t>(i + lookup_n + k)];
-                }
-                if (got > 0) {
-                    int32_t c = 0;
-                    while (c < k_lookup_ctx_max && i - 1 - c >= 0 &&
-                           tokens[static_cast<size_t>(i - 1 - c)] == tokens[static_cast<size_t>(len - tail - 1 - c)]) {
-                        ++c;
-                    }
-                    *ctx = c;
-                    return got;
-                }
-            }
-        }
-        return 0;
     }
 
     // DSpark block drafter (GPU 0; TP=2 splits target lm_head across cards 0 & 1 and gathers into base_logits)
@@ -2540,8 +2462,14 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
     impl & p   = *p_;
     p.n_cards  = n_cards;
-    p.spec_d   = std::max(1, std::min(k_max_b - 1, params.config.spec_d));
-    p.lookup_n = params.config.lookup > 0 ? params.config.lookup : 0;
+    p.spec_d   = std::max(0, std::min(k_max_b - 1, params.config.spec_d));
+    if (params.config.lookup >= 0) {
+        p.lookup_n = params.config.lookup;
+    } else if (const char * fl = std::getenv("FNFL_LOOKUP")) {
+        p.lookup_n = std::max(0, std::atoi(fl));
+    } else {
+        p.lookup_n = 0;
+    }
     if (const char * lm = std::getenv("FNFL_INK_LOOKUP_MAX")) {
         p.look_max = std::max(1, std::min(k_max_b - 1, std::atoi(lm)));
     }
@@ -2560,8 +2488,12 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
     p.samp.temperature = params.temperature;
     p.samp.top_k       = params.top_k;
-    p.samp.top_p       = params.top_p;
-    p.samp.min_p       = params.min_p;
+    p.samp.top_p           = params.top_p;
+    p.samp.min_p           = params.min_p;
+    p.samp.penalty_last_n  = params.penalty_last_n;
+    p.samp.penalty_repeat  = params.penalty_repeat;
+    p.samp.penalty_freq    = params.penalty_freq;
+    p.samp.penalty_present = params.penalty_present;
 
     load_options opt;
     opt.n_ctx          = params.n_ctx;
@@ -2591,16 +2523,19 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
             opt.exp_cache_mib = std::max(0, std::atoi(xm));
         }
     }
-    if (!params.draft_path.empty()) {
+    if (p.spec_d > 0 && !params.draft_path.empty()) {
         std::error_code ec;
         const auto      fsz = std::filesystem::file_size(params.draft_path, ec);
         if (!ec && fsz > 0) {
             const int32_t mib = static_cast<int32_t>((fsz + (1ull << 20) - 1) >> 20);
-            opt.reserve_mib += std::max<int32_t>(512, mib + 512);
+            // DSpark lives on card 0 only; opt.reserve_mib already covers graph/runtime headroom, so reserve the
+            // drafter's weights plus ~256 MiB for its KV cache, activations, and head-fold scratch.
+            opt.draft_reserve_mib = std::max<int32_t>(384, mib + 256);
         } else {
-            opt.reserve_mib += 1024;
+            opt.draft_reserve_mib = 768;
         }
     }
+    opt.lora_adapters = &params.lora_adapters;
     if (!load_weights(params.model_path, n_cards, devices, opt, p.hp, p.cards, p.lr, err)) {
         for (auto & c : p.cards) {
             free_card(c);
@@ -2662,7 +2597,7 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     }
 
     // optional DSpark drafter (-md / auto sibling) on GPU 0
-    if (!params.draft_path.empty()) {
+    if (p.spec_d > 0 && !params.draft_path.empty()) {
         const int32_t n_visits = static_cast<int32_t>(p.sched.size());
         std::string   derr;
         if (!p.dspark.load(params.draft_path, p.cards[0].device, p.hp.n_embd, p.hp.n_vocab_out, n_visits, p.n_ctx,
@@ -2680,7 +2615,8 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
             bool fold_ok = true;
             for (int32_t c = 0; c < n_cards && fold_ok; ++c) {
                 fold_ok = p.dspark.fold_head(p.cards[static_cast<size_t>(c)].lm_head,
-                                             p.cards[static_cast<size_t>(c)].vocab_off, p.cards[0].stream, derr);
+                                             p.cards[static_cast<size_t>(c)].vocab_off, p.cards[0].stream, derr,
+                                             p.cards[static_cast<size_t>(c)].device);
             }
             if (fold_ok) {
                 fold_ok = p.dspark.finish_fold(p.cards[0].stream, derr);
@@ -2813,13 +2749,25 @@ bool engine::load(const fnfl_load_params & params, fnfl_model_meta & meta, std::
     for (const auto & cc : p.cards) {
         host_gib += static_cast<double>(cc.host_expert_bytes) / gib;
     }
+    char w_buf[64];
+    const size_t w_diff = n_cards == 2
+                              ? (p.cards[0].weight_bytes > p.cards[1].weight_bytes
+                                     ? p.cards[0].weight_bytes - p.cards[1].weight_bytes
+                                     : p.cards[1].weight_bytes - p.cards[0].weight_bytes)
+                              : 0;
+    if (n_cards == 2 && w_diff >= (16ull << 20)) {
+        std::snprintf(w_buf, sizeof(w_buf), "%.2f/%.2f GiB", static_cast<double>(p.cards[0].weight_bytes) / gib,
+                      static_cast<double>(p.cards[1].weight_bytes) / gib);
+    } else {
+        std::snprintf(w_buf, sizeof(w_buf), "%.2f GiB/card", static_cast<double>(p.cards[0].weight_bytes) / gib);
+    }
     std::fprintf(stderr,
                  "FNFL inkling2: %s %dL (%d visits, %d full + %d SWA [window %d], D=%d, %d x top-%d experts, softcap "
-                 "%.1f) on %d GPU(s) in %.2f s | ctx %d | weights %.2f GiB/card, host experts %.2f GiB | lookup=%d "
+                 "%.1f) on %d GPU(s) in %.2f s | ctx %d | weights %s, host experts %.2f GiB | lookup=%d "
                  "graphs=%s\n",
                  p.hp.arch.c_str(), p.hp.n_layer, static_cast<int32_t>(p.sched.size()), n_full, p.hp.n_layer - n_full,
                  p.hp.n_swa, p.hp.n_embd, p.hp.n_expert, p.hp.n_expert_used, static_cast<double>(p.hp.softcap),
-                 n_cards, ms_since(t0) / 1000.0, p.n_ctx, static_cast<double>(p.cards[0].weight_bytes) / gib, host_gib,
+                 n_cards, ms_since(t0) / 1000.0, p.n_ctx, w_buf, host_gib,
                  p.lookup_n, p.use_graph ? "on" : "off");
     if (!p.cpuc.empty()) {
         std::fprintf(stderr,
@@ -2862,8 +2810,12 @@ fnfl_status engine::set_sampling(int32_t slot, const fnfl_sampling & params, std
         err = "inkling2: only slot 0";
         return FNFL_BAD_REQUEST;
     }
+    if (!fn::runtime::host_penalties_check(params, err)) {
+        return FNFL_BAD_REQUEST;
+    }
     fn::think::config tc;
     tc.budget        = params.reasoning_budget;
+    tc.loop_detect   = params.reasoning_loop_detect;
     tc.open          = params.think_open;
     tc.close         = params.think_close;
     tc.ends          = params.think_ends;
@@ -2898,7 +2850,7 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
     bool                 no_ctx = false;
     const fnfl_status    st     = p.plan_prefill(tokens, n_tokens, n_reuse, full, from, no_ctx);
     if (st != FNFL_OK) {
-        return st;
+        return no_ctx ? FNFL_NO_CONTEXT : st;
     }
     const int32_t total = static_cast<int32_t>(full.size());
     int32_t       done  = from;
@@ -2909,12 +2861,12 @@ fnfl_status engine::prefill(int32_t slot, const int32_t * tokens, int32_t n_toke
         done += T;
         if (!last && progress != nullptr && !progress(user, from, done, total)) {
             if (n_processed != nullptr) {
-                *n_processed = done;
+                *n_processed = done - from;
             }
             return FNFL_CANCELLED;
         }
     }
-    p.finish_prefill();
+    if (!p.finish_prefill()) return FNFL_ERROR;
     if (n_processed != nullptr) {
         *n_processed = total - from;
     }
@@ -2931,11 +2883,11 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         p.last_err = "inkling2: invalid slot";
         return FNFL_BAD_REQUEST;
     }
-    if (p.pending < 0) {
+    if (p.pending < 0 && p.samp.max_tokens != 0) {
         p.last_err = "inkling2: step without a prefill";
         return FNFL_BAD_REQUEST;
     }
-    if (p.budget <= 0 || p.pos >= p.n_ctx - 1) {
+    if (p.budget <= 0 || (!p.bootstrap && p.pos >= p.n_ctx - 1)) {
         result.end = true;
         p.print_profile();
         return FNFL_OK;
@@ -2974,7 +2926,8 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
         // last lookup step took all its drafts
         constexpr int32_t k_lookup_long_ctx = 8;
         int32_t           ctx               = 0;
-        n_draft = p.try_lookup(p.pending, std::max(max_d, std::min(p.look_max, room)), drafts, &ctx);
+        n_draft = p.lookup.propose(p.tokens, p.lookup_n, std::max(max_d, std::min(p.look_max, room)),
+                                   drafts, &p.pending, &ctx);
         if (n_draft > max_d && !(p.look_full || ctx >= k_lookup_long_ctx)) {
             n_draft = max_d;
         }
@@ -2996,16 +2949,21 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     p.note_written(p.pos + n_draft + 1);
     const auto t1 = clk::now();
 
+    const bool         host_pen = fn::runtime::host_penalties_active(p.samp);
     int32_t            accepted = 0;
     int32_t            bonus    = -1;
     std::vector<float> row;
     for (int32_t j = 0; j < n_draft; ++j) {
         int32_t t;
-        if (p.samp.temperature <= 0.0f) {
+        if (p.samp.temperature <= 0.0f && !host_pen) {
             t = final_ids[j];
         } else {
             p.gather_logits_row(j, row);
-            t = sample_from_logits(row.data(), p.hp.n_vocab_out, p.samp, p.rng);
+            t = p.sampler.sample(row.data(), p.hp.n_vocab_out, p.samp, p.rng, p.tokens, batch, j + 1);
+            if (t < 0) {
+                p.last_err = "inkling2: no finite candidate";
+                return FNFL_ERROR;
+            }
         }
         if (t != drafts[j]) {
             bonus = t;
@@ -3015,11 +2973,15 @@ fnfl_status engine::step(int32_t slot, fnfl_step_result & result) {
     }
     const int32_t verified = accepted; // the drafts the target agreed with (before the think / EOG / budget cuts)
     if (bonus < 0) {
-        if (p.samp.temperature <= 0.0f) {
+        if (p.samp.temperature <= 0.0f && !host_pen) {
             bonus = final_ids[n_draft];
         } else {
             p.gather_logits_row(n_draft, row);
-            bonus = sample_from_logits(row.data(), p.hp.n_vocab_out, p.samp, p.rng);
+            bonus = p.sampler.sample(row.data(), p.hp.n_vocab_out, p.samp, p.rng, p.tokens, batch, n_draft + 1);
+            if (bonus < 0) {
+                p.last_err = "inkling2: no finite candidate";
+                return FNFL_ERROR;
+            }
         }
     }
 
@@ -3164,8 +3126,8 @@ fnfl_status engine::slot_tokens(int32_t slot, std::vector<int32_t> & tokens, int
     if (slot != 0) {
         return FNFL_BAD_REQUEST;
     }
-    tokens.assign(p_->tokens.begin(),
-                  p_->tokens.begin() + std::min<size_t>(p_->tokens.size(), static_cast<size_t>(p_->pos)));
+    // Truncate retains the full prefix even when prefill must replay part of it.
+    tokens = p_->tokens;
     pending = p_->pending;
     return FNFL_OK;
 }
@@ -3242,8 +3204,8 @@ fnfl_read_status engine::read_step(int32_t slot, int32_t n_groups) {
     if (!last) {
         return FNFL_READ_CHUNK_DONE;
     }
-    p.finish_prefill();
-    p.rj.active    = false;
+    p.rj.active = false;
+    if (!p.finish_prefill()) return FNFL_READ_ERROR;
     const double s = ms_since(p.rj.t0) / 1000.0;
     std::fprintf(stderr, "FNFL inkling2 read: %d tokens (%d kept, %d read) in %.3f s (%.1f tok/s)\n", p.rj.total,
                  p.rj.from, p.rj.total - p.rj.from, s, (p.rj.total - p.rj.from) / std::max(s, 1e-6));
@@ -3354,7 +3316,7 @@ fnfl_status engine::state_load(int32_t slot, const void * src, int64_t bytes, co
     std::memcpy(&h, src, sizeof(h));
     if (h.magic != k_blob_magic || h.version != k_blob_version || h.n_cards != p.n_cards ||
         h.n_slot != p.hp.n_slot() || h.swa_cells != p.lr.swa_cells || h.n_embd != p.hp.n_embd ||
-        h.conv_ch != p.cards[0].conv_ch || h.n_conv != p.hp.n_conv || h.pos <= 0 || h.pos >= p.n_ctx ||
+        h.conv_ch != p.cards[0].conv_ch || h.n_conv != p.hp.n_conv || h.pos <= 0 || h.pos > p.n_ctx ||
         static_cast<int64_t>(h.pos) != n_pfx) {
         err = "inkling2: state adopt: the blob is not this engine's state of these tokens";
         return FNFL_BAD_REQUEST;
@@ -3414,6 +3376,43 @@ bool engine::pool(fnfl_pool_report & out) const {
     out.capacity_cells = p_->n_ctx;
     out.mapped[0]      = p_->pos;
     return true;
+}
+
+void register_engine() {
+    fn::engine_descriptor desc;
+    desc.arch_names                    = {"inkling2", "inkling2_loop"};
+    desc.err_prefix                    = "inkling2";
+    desc.display_name                  = "Inkling 2";
+    desc.draft                         = fn::draft_kind::sibling_dspark;
+    desc.auto_draft_why                = " -md sibling DSpark found;";
+    desc.default_spec_d_cuda           = 4;
+    desc.default_spec_d_hip            = 3;
+    desc.default_spec_d_requires_draft = true;
+    desc.single_slot_only              = true;
+    desc.supports_lora                 = true;
+    desc.supports_lookup               = true;
+    desc.vram_skip_experts             = true;
+    desc.find_sibling_draft            = [](const std::string & model_path) -> std::string {
+        const std::vector<std::string> found = fn::find_sibling_ggufs(model_path, "dspark-");
+        for (const std::string & f : found) {
+            const size_t slash = f.find_last_of("/\\");
+            const std::string name = fn::ascii_lower(slash == std::string::npos ? f : f.substr(slash + 1));
+            if (name.find("_old") == std::string::npos && name.find("q8_0") != std::string::npos) {
+                return f;
+            }
+        }
+        for (const std::string & f : found) {
+            const size_t slash = f.find_last_of("/\\");
+            const std::string name = fn::ascii_lower(slash == std::string::npos ? f : f.substr(slash + 1));
+            if (name.find("_old") == std::string::npos) {
+                return f;
+            }
+        }
+        return found.empty() ? std::string() : found.front();
+    };
+    desc.has_spec_draft = [](const fnfl_load_params & p) { return !p.draft_path.empty(); };
+    desc.create         = []() { return std::make_unique<engine>(); };
+    fn::register_engine(std::move(desc));
 }
 
 } // namespace fn::inkling2

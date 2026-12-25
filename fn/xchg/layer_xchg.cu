@@ -135,46 +135,43 @@ __global__ void __launch_bounds__(32 * max_rows) send_route_kernel(const int32_t
                                                                    const float * __restrict__ sg,
                                                                    int32_t * __restrict__ ids_local, uint32_t * peer) {
     const int32_t b = threadIdx.x / 32;
-    const int32_t l = threadIdx.x % 32;
-    if (l >= words_route) {
-        return;
+    // lane l words l, l + 32, ...: a test-time top-k above 8 (FNFL_QWEN4_TOPK) makes words_route 36 (> 32 lanes)
+    for (int32_t l = threadIdx.x % 32; l < words_route; l += 32) {
+        uint32_t w = 0u;
+        if (l < route_used) {
+            const int32_t id = ids_full[b * ids_stride + l];
+            ids_local[b * route_used + l] = id;
+            w = static_cast<uint32_t>(id);
+        } else if (l < 2 * route_used) {
+            w = canonical(wts[b * route_used + (l - route_used)]);
+        } else if (l == 2 * route_used) {
+            w = canonical(sg[b]);
+        }
+        peer[b * words_route + l] = w;
     }
-    uint32_t w = 0u;
-    if (l < route_used) {
-        const int32_t id = ids_full[b * ids_stride + l];
-        ids_local[b * route_used + l] = id;
-        w = static_cast<uint32_t>(id);
-    } else if (l < 2 * route_used) {
-        w = canonical(wts[b * route_used + (l - route_used)]);
-    } else if (l == 2 * route_used) {
-        w = canonical(sg[b]);
-    }
-    peer[b * words_route + l] = w;
 }
 
-// one thread a 16-byte word of the B x words_route payload
-__global__ void __launch_bounds__(32) recv_route_kernel(uint32_t * slot, int32_t * __restrict__ ids,
+// one thread per 16-byte word (striding when n4 > blockDim.x, e.g. B = 6..8)
+__global__ void __launch_bounds__(64) recv_route_kernel(uint32_t * slot, int32_t * __restrict__ ids,
                                                         float * __restrict__ wts, float * __restrict__ sg,
                                                         uint32_t * err, int32_t n4) {
-    const int32_t u = threadIdx.x;
-    if (u >= n4) {
-        return;
-    }
-    const uint4 * p[1] = {reinterpret_cast<const uint4 *>(slot) + u};
-    uint4 v[1];
-    poll<1>(p, v, err, err_poll_route);
-    reset4(reinterpret_cast<uint4 *>(slot) + u);
-    const uint32_t x[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
-    const int32_t b = u / (words_route / 4);
+    for (int32_t u = static_cast<int32_t>(threadIdx.x); u < n4; u += static_cast<int32_t>(blockDim.x)) {
+        const uint4 * p[1] = {reinterpret_cast<const uint4 *>(slot) + u};
+        uint4 v[1];
+        poll<1>(p, v, err, err_poll_route);
+        reset4(reinterpret_cast<uint4 *>(slot) + u);
+        const uint32_t x[4] = {v[0].x, v[0].y, v[0].z, v[0].w};
+        const int32_t b = u / (words_route / 4);
 #pragma unroll
-    for (int32_t j = 0; j < 4; ++j) {
-        const int32_t w = 4 * (u % (words_route / 4)) + j;
-        if (w < route_used) {
-            ids[b * route_used + w] = static_cast<int32_t>(x[j]);
-        } else if (w < 2 * route_used) {
-            wts[b * route_used + (w - route_used)] = __uint_as_float(x[j]);
-        } else if (w == 2 * route_used) {
-            sg[b] = __uint_as_float(x[j]);
+        for (int32_t j = 0; j < 4; ++j) {
+            const int32_t w = 4 * (u % (words_route / 4)) + j;
+            if (w < route_used) {
+                ids[b * route_used + w] = static_cast<int32_t>(x[j]);
+            } else if (w < 2 * route_used) {
+                wts[b * route_used + (w - route_used)] = __uint_as_float(x[j]);
+            } else if (w == 2 * route_used) {
+                sg[b] = __uint_as_float(x[j]);
+            }
         }
     }
 }
@@ -531,8 +528,10 @@ bool recv_route(int32_t rows, float * slot, int32_t * ids, float * wts, float * 
         stream == nullptr) {
         return false;
     }
-    recv_route_kernel<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(
-        reinterpret_cast<uint32_t *>(slot), ids, wts, sg, err, rows * words_route / 4); // words handled as bits
+    const int32_t n4 = rows * words_route / 4;
+    const int32_t nt = n4 > 32 ? 64 : 32;
+    recv_route_kernel<<<1, nt, 0, static_cast<cudaStream_t>(stream)>>>(
+        reinterpret_cast<uint32_t *>(slot), ids, wts, sg, err, n4); // words handled as bits
     return launched();
 }
 

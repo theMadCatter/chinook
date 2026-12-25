@@ -2026,13 +2026,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_sampling());
     add_opt(common_arg(
         {"--repeat-last-n"}, "N",
-        string_format("last n tokens to consider for penalize (default: %d, 0 = disabled)", params.sampling.penalty_last_n),
+        string_format("last n tokens to consider for penalize (default: %d, 0 = disabled, -1 = ctx_size)", params.sampling.penalty_last_n),
         [](common_params & params, int value) {
-            if (value < 0) {
+            if (value < -1) {
                 throw std::runtime_error(string_format("error: invalid repeat-last-n = %d\n", value));
             }
             params.sampling.penalty_last_n = value;
-            params.sampling.n_prev = std::max(params.sampling.n_prev, params.sampling.penalty_last_n);
+            if (value > 0) {
+                params.sampling.n_prev = std::max(params.sampling.n_prev, params.sampling.penalty_last_n);
+            }
             params.sampling.user_sampling_config |= common_params_sampling_config::COMMON_PARAMS_SAMPLING_CONFIG_PENALTY_LAST_N;
         }
     ).set_sampling());
@@ -2409,6 +2411,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.cache_type_v = kv_cache_type_from_str(value);
         }
     ).set_env("LLAMA_ARG_CACHE_TYPE_V"));
+    add_opt(common_arg(
+        {"--cache-type-k-swa"}, "TYPE",
+        "KV cache data type for sliding-window K layers (Chinook Muse Glimmer keeps SWA rings in F16)",
+        [](common_params &, const std::string & value) {
+            (void) kv_cache_type_from_str(value);
+        }
+    ));
+    add_opt(common_arg(
+        {"--cache-type-v-swa"}, "TYPE",
+        "KV cache data type for sliding-window V layers (Chinook Muse Glimmer keeps SWA rings in F16)",
+        [](common_params &, const std::string & value) {
+            (void) kv_cache_type_from_str(value);
+        }
+    ));
     add_opt(common_arg(
         {"--hellaswag"},
         "compute HellaSwag score over random tasks from datafile supplied with -f",
@@ -3651,6 +3667,15 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_THINK_BUDGET_MESSAGE"));
     add_opt(common_arg(
+        {"--reasoning-loop-detect"},
+        {"--no-reasoning-loop-detect"},
+        "detect stuck repetition loops inside reasoning and force the model's closing sequence without capping\n"
+        "productive long reasoning (default: disabled; per-request 'reasoning_loop_detect' overrides it)",
+        [](common_params & params, bool value) {
+            params.sampling.reasoning_loop_detect = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_COMPLETION, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_REASONING_LOOP_DETECT"));
+    add_opt(common_arg(
         {"--reasoning-preserve"},
         {"--no-reasoning-preserve"},
         "preserve reasoning trace in the full history, not just the last assistant message (default: enabled)\n"
@@ -4063,6 +4088,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            params.fnfl.spec_draft_n_max   = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
@@ -4185,6 +4211,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.fnfl.ple_table = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-ple-gguf"}, "FNAME",
+        "FNFL: load per_layer_token_embd.weight from a standalone GGUF shard (for example a BF16 PLE shard) instead "
+        "of the model's own shards, validating any present ple.* metadata and tensor shape against the loaded model",
+        [](common_params & params, const std::string & value) {
+            if (value.empty()) {
+                throw std::invalid_argument("--fnfl-ple-gguf requires a file path");
+            }
+            params.fnfl.ple_gguf = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
     // FNFL (STALL): the lazy PLE table read in on a background thread once loaded
     add_opt(common_arg(
         {"--fnfl-ple-warm"}, "on|off",
@@ -4255,15 +4292,69 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
-        {"--fnfl-kv-format"}, "bf16|q8",
-        "FNFL (KV8): the target KV cache's format: q8, int8 codes with an FP16 scale a group of 64, or bf16 (default: "
-        "q8 on resident TP on two cards, bf16 with --fnfl-single-card, --fnfl-cached-tp or --fnfl-kv-host, where q8 "
-        "is refused; with q8 and -np above 1 the KV pool is the whole -c, each slot's context at most the model's)",
+        {"--fnfl-kv-format"}, "bf16|q8|fp16|fwht_q4|fwht_q3",
+        "FNFL: KV cache format. Qwen4 accepts bf16 or q8 (default: q8 on 2-card resident TP, bf16 otherwise). "
+        "Qwen3.5/3.8 accepts fp16 (default), fwht_q4 (3.56x smaller KV), or fwht_q3 (4.57x smaller KV).",
         [](common_params & params, const std::string & value) {
-            if (value != "bf16" && value != "q8") {
-                throw std::invalid_argument("--fnfl-kv-format is bf16 or q8");
+            if (value != "bf16" && value != "q8" && value != "fp16" && value != "f16" &&
+                value != "fwht_q4" && value != "fwht_q3") {
+                throw std::invalid_argument("--fnfl-kv-format must be bf16, q8, fp16, fwht_q4, or fwht_q3");
             }
             params.fnfl.kv_format = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-rope-scale"}, "none|yarn|ntk|dca",
+        "FNFL (qwen35): RoPE context scaling mode: none (default), yarn, ntk (dynamic NTK), or dca (dual-chunk attention)",
+        [](common_params & params, const std::string & value) {
+            if (value != "none" && value != "yarn" && value != "ntk" && value != "dca") {
+                throw std::invalid_argument("--fnfl-rope-scale must be none, yarn, ntk, or dca");
+            }
+            params.fnfl.rope_scale = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-rope-factor"}, "F",
+        "FNFL (qwen35): RoPE extension factor >= 1.0 for --fnfl-rope-scale yarn|ntk (default: 1.0)",
+        [](common_params & params, const std::string & value) {
+            const float f = std::stof(value);
+            if (!std::isfinite(f) || f < 1.0f) {
+                throw std::invalid_argument("--fnfl-rope-factor must be a finite number >= 1.0");
+            }
+            params.fnfl.rope_factor = f;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-rope-orig-ctx"}, "N",
+        "FNFL (qwen35): pretrained context length for RoPE scaling (default: model context_length)",
+        [](common_params & params, const std::string & value) {
+            const int32_t n = std::stoi(value);
+            if (n < 1) {
+                throw std::invalid_argument("--fnfl-rope-orig-ctx must be >= 1");
+            }
+            params.fnfl.rope_orig_ctx = n;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-rope-dca-chunk"}, "N",
+        "FNFL (qwen35): Dual-Chunk Attention chunk size >= 2 (default: orig context)",
+        [](common_params & params, const std::string & value) {
+            const int32_t n = std::stoi(value);
+            if (n < 2) {
+                throw std::invalid_argument("--fnfl-rope-dca-chunk must be >= 2");
+            }
+            params.fnfl.rope_dca_chunk = n;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-rope-dca-local"}, "N",
+        "FNFL (qwen35): Dual-Chunk Attention local exact-distance window >= 0 (default: chunk / 8)",
+        [](common_params & params, const std::string & value) {
+            const int32_t n = std::stoi(value);
+            if (n < 0) {
+                throw std::invalid_argument("--fnfl-rope-dca-local must be >= 0");
+            }
+            params.fnfl.rope_dca_local = n;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     // TTTS1: the split across two boxes
@@ -4420,18 +4511,55 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         [](common_params & params, const std::string & value) {
             if (value == "f16") {
                 params.fnfl.vision_host_f16 = true;
-            } else if (value != "f32") {
+            } else if (value == "f32") {
+                params.fnfl.vision_host_f16 = false;
+            } else {
                 throw std::invalid_argument("--fnfl-vision-host-weights is f32 or f16");
             }
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-vision-host-cache-mb"}, "MB",
+        "FNFL: host-RAM LRU cache budget in MiB for --fnfl-vision-host merged image embeddings, 0..16384 "
+        "(default: 1024; 0 disables). Reuses encoded image embeddings across slot evictions and session resumes "
+        "using a 128-bit content key with 0 B VRAM",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 16384) {
+                throw std::invalid_argument("--fnfl-vision-host-cache-mb is 0..16384");
+            }
+            params.fnfl.vision_host_cache_mb = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("CHINOOK_VISION_HOST_CACHE_MB"));
+    add_opt(common_arg(
+        {"--fnfl-max-images"}, "N",
+        "FNFL: maximum number of images accepted in a single chat request, 1..1024 (default: 16). "
+        "Values above 16 also raise the HTTP payload limit up to the 512 MiB auto cap unless "
+        "--fnfl-max-image-body-mb is set",
+        [](common_params & params, int value) {
+            if (value < 1 || value > 1024) {
+                throw std::invalid_argument("--fnfl-max-images is 1..1024");
+            }
+            params.fnfl.max_images = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("CHINOOK_MAX_IMAGES"));
+    add_opt(common_arg(
+        {"--fnfl-max-image-body-mb"}, "MB",
+        "FNFL: HTTP request body size limit in MiB for vision requests, 0..4096 (default: 0 = auto, "
+        "scaled from --fnfl-max-images and capped at 512 MiB)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 4096) {
+                throw std::invalid_argument("--fnfl-max-image-body-mb is 0..4096");
+            }
+            params.fnfl.max_image_body_mb = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("CHINOOK_MAX_IMAGE_BODY_MB"));
     // FNFL (SP2): the proposal count and the draft attention switch
     add_opt(common_arg(
         {"--fnfl-spec-d"}, "N",
-        "FNFL: the MTP drafts a speculative step proposes, 1..4 (default: 2)",
+        "FNFL: the drafts a speculative step proposes, 0 (off) or 1..15 (per-engine cap enforced at load; default: 2)",
         [](common_params & params, int value) {
-            if (value < 1 || value > 7) {
-                throw std::invalid_argument("--fnfl-spec-d is 1..7");
+            if (value < 0 || value > 15) {
+                throw std::invalid_argument("--fnfl-spec-d is 0..15");
             }
             params.fnfl.spec_d = value;
             params.fnfl.spec_d_explicit = true; // Chinook's autoconfig keeps an explicit depth
@@ -4450,6 +4578,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "lookup and host-embd defaults); the CHINOOK_PLAN line still prints (also: CHINOOK_AUTOCONFIG=0)",
         [](common_params & params) { params.fnfl.no_autoconfig = true; }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-qsa-cert"},
+        "Chinook: enable SYM_INT8 + seeded 16-subset certified exact QSA block rejection (default: off; also CHINOOK_QSA_CERT=1)",
+        [](common_params & params) { params.fnfl.qsa_cert = true; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-prompt-chunk"}, "N",
+        "FNFL (qwen4exp): prefill chunk size in rows for arena and staging allocations, 0 (default: 8192, or 2048 on "
+        "Flash-Next Coder HIP) or 512..8192 in multiples of 256. Lowering to 4096 or 2048 frees ~0.49 or ~0.74 GiB "
+        "VRAM per card on 2-card Qwen4 (helps avoid evictions on display-attached GPUs or long contexts)",
+        [](common_params & params, int value) {
+            if (value != 0 && (value < 512 || value > 8192 || value % 256 != 0)) {
+                throw std::invalid_argument("--fnfl-prompt-chunk must be 0 or 512..8192 in multiples of 256");
+            }
+            params.fnfl.prompt_chunk_rows = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("CHINOOK_PROMPT_CHUNK"));
     // FNFL (MUP1 piece 3): small reads beside writers in one step
     add_opt(
         common_arg(
@@ -4536,6 +4681,14 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--fnfl-symbolic-draft"},
+        "FNFL: enable bit-exact W<=7 CPU symbolic refactor drafter for mechanical code refactors (symbol rename, "
+        "field rename, signature add/reorder). Runs ahead of --fnfl-lookup and MTP on B<=8 single-slot decode verify "
+        "(also widens --fnfl-lookup up to B<=8; inactive during joint multi-slot rounds; default: off; also "
+        "CHINOOK_SYMBOLIC_DRAFT=1)",
+        [](common_params & params) { params.fnfl.symbolic_draft = true; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--fnfl-hc-route"}, "peer|pull|host",
         "FNFL, with --fnfl-hc-packed on: how the HC moments (X-HC) reach the other card in decode. peer writes them "
         "into the other card's memory; pull lets the receiving card read them from the sender's memory; host writes "
@@ -4607,14 +4760,34 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     // 0 off: fixed --fnfl-spec-d semantics, bit-identical.
     add_opt(common_arg(
         {"--fnfl-adaptive-d"}, "N",
-        "FNFL (J12): 0 off (default: fixed --fnfl-spec-d) | "
+        "FNFL (J12): 0 off (fixed --fnfl-spec-d) | "
         "1 on: lagging accept-rate controller adjusts speculative depth around --fnfl-spec-d "
-        "(AIMD shape, bounds 1..4, per-slot, host-side only; see --fnfl-adaptive-window/cooldown/margin)",
+        "(AIMD shape, bounds 1..4, per-slot, host-side only; auto-enabled under expert cache unless explicitly 0)",
         [](common_params & params, int value) {
             if (value != 0 && value != 1) {
                 throw std::invalid_argument("--fnfl-adaptive-d is 0|1");
             }
             params.fnfl.adaptive_d = value == 1;
+            params.fnfl.adaptive_d_explicit = true;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-deterministic"},
+        "FNFL: reproducible greedy (temperature=0) outputs across repeated requests by disabling CPU expert-cache misses "
+        "(forces GPU-only misses, prompt_cpu_share=0) and using the lone router on joint batches",
+        [](common_params & params) { params.fnfl.deterministic = true; }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
+        {"--fnfl-route-norm-k"}, "N",
+        "FNFL: test-time MoE top-k norm calibration (Watch Your Norms Eq. 4, token_alpha, arXiv:2612.13386): scale "
+        "the routed top-r weights by mass(top-r) / mass(top-N), i.e. w_i = p_i / sum(top-N p), with r the build's "
+        "routed top-k (-DFNFL_QWEN4_TOPK) and N the checkpoint's trained top-k (8 for Qwen4-35B-A3B). Applies to the "
+        "target and the MTP draft routers; the shared expert is untouched. 0 or N >= r: off (default: 0)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 32) {
+                throw std::invalid_argument("--fnfl-route-norm-k is 0..32");
+            }
+            params.fnfl.route_norm_k = value;
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
@@ -4681,7 +4854,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.fnfl.dflash2_tau = -1.0f;
             } else {
                 const float v = std::stof(value);
-                if (v < -2.0f || v > 1.0f) {
+                if (!std::isfinite(v) || v < -2.0f || v > 1.0f) {
                     throw std::invalid_argument("--fnfl-dflash2-tau: expected 0, (0..1], or [-2..0) / ev");
                 }
                 params.fnfl.dflash2_tau = v;
@@ -4700,6 +4873,17 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--fnfl-dflash2-far-cap"}, "N",
+        "FNFL: DFlash2 far-KV archive capacity in tokens (0=default 32768 resident; 32769..1048576 enables 2-level hierarchical host-backed retrieval)",
+        [](common_params & params, const std::string & value) {
+            const int32_t n = std::stoi(value);
+            if (n != 0 && (n <= 32768 || n > 1048576)) {
+                throw std::invalid_argument("--fnfl-dflash2-far-cap: expected 0 or 32769..1048576");
+            }
+            params.fnfl.dflash2_far_cap = n;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}));
+    add_opt(common_arg(
         {"--fnfl-hybrid"},
         "FNFL: hybrid dual-drafter mode — keep MTP active alongside --fnfl-dflash2 and auto-route per request (bandit) + DFlash2 joint verify + 7-tok lookup",
         [](common_params & params) { params.fnfl.hybrid = true; }
@@ -4715,7 +4899,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 params.fnfl.mtp_tau = -1.0f;
             } else {
                 const float v = std::stof(value);
-                if (v < -2.0f || v > 1.0f) {
+                if (!std::isfinite(v) || v < -2.0f || v > 1.0f) {
                     throw std::invalid_argument("--fnfl-mtp-tau: expected 0, (0..1], or [-2..0) / ev");
                 }
                 params.fnfl.mtp_tau = v;
@@ -4751,6 +4935,29 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_examples({LLAMA_EXAMPLE_SERVER}));
     add_opt(common_arg(
+        {"--fnfl-pc-dir"}, "DIR",
+        "FNFL PC1: persist same-host prompt-cache state blobs across restarts in DIR via NVMe cartridge_store "
+        "(implies --fnfl-pc; dir must be user-owned and not group/world-writable; blobs are scoped by a 256-bit "
+        "model/adapter/build/config fingerprint; fsync durability on by default, set CHINOOK_PC_DISK_SYNC=0 to disable; "
+        "pair with --fnfl-pc-evict-only to reduce write churn on multi-turn chats; default off)",
+        [](common_params & params, const std::string & value) {
+            if (!value.empty()) {
+                params.fnfl.prompt_cache     = true;
+                params.fnfl.prompt_cache_dir = value;
+            }
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("CHINOOK_PC_DIR"));
+    add_opt(common_arg(
+        {"--fnfl-pc-disk-gb"}, "GB",
+        "FNFL PC1: disk quota in GiB for --fnfl-pc-dir LRU eviction (0..4096; 0: unlimited; default: 16)",
+        [](common_params & params, int value) {
+            if (value < 0 || value > 4096) {
+                throw std::invalid_argument("--fnfl-pc-disk-gb is 0 .. 4096");
+            }
+            params.fnfl.prompt_cache_disk_gb = value;
+        }
+    ).set_examples({LLAMA_EXAMPLE_SERVER}).set_env("CHINOOK_PC_DISK_GB"));
+    add_opt(common_arg(
         {"--fnfl-test-eog"}, "ID",
         "FNFL TEST (SV1): add token ID to the end-of-generation set (repeatable)",
         [](common_params & params, int value) { params.fnfl.test_eog.push_back(value); }
@@ -4776,6 +4983,13 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             const auto types_str = string_split<std::string>(value, ',');
             auto types = common_spec_types_from_names(types_str);
             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
+            if (types.size() == 1 && types[0] == COMMON_SPECULATIVE_TYPE_NONE) {
+                params.fnfl.spec_d = 0;
+                params.fnfl.spec_d_explicit = true;
+                if (params.fnfl.lookup < 0) {
+                    params.fnfl.lookup = 0;
+                }
+            }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
     add_opt(common_arg(

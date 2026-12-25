@@ -88,14 +88,16 @@
 
 namespace fn::experts {
 
-// q8_0: gate/up and down. ME1: q4_k, q5_k (gate/up) and q5_1 (down); Qwen4 UD-Q4_K_XL adds q5_k and q6_k down
-enum class fmt : int32_t { iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, q2_0, iq4_nl, q8_0, q4_k, q5_k, q5_1, q6_k };
+// q8_0: gate/up and down. ME1: q4_k, q5_k (gate/up) and q5_1 (down); Qwen4 adds q5_k, q6_k, iq3_s down and iq4_xs gate/up
+enum class fmt : int32_t { iq2_xxs, iq2_xs, iq2_s, iq3_xxs, iq3_s, q2_0, iq4_nl, q8_0, q4_k, q5_k, q5_1, q6_k, iq4_xs };
 
 constexpr int32_t n_ff_card = fn::n_ff_expert / 2; // channels a card owns per expert (320 FN, 256 Qwen4)
 #ifdef FNFL_MODEL_FN
 constexpr int32_t max_rows = 5;     // SP2: up to 5-row verification pass (1 anchor + 4 MTP drafts)
 #else
-constexpr int32_t max_rows = 8;     // DF2: up to 8-row verification pass
+// DF2: up to 8-row verification pass. A test-time top-k above 8 (FNFL_QWEN4_TOPK) doubles the routed slots: down's
+// shared memory (experts.cu dn_smem) then fits Volta's 96 KiB only up to 5 rows (1 anchor + 4 drafts)
+constexpr int32_t max_rows = fn::n_expert_used > 8 ? 5 : 8;
 #endif
 constexpr int32_t max_slots = fn::n_expert_used * max_rows; // routed (expert, row) pairs at max_rows
 constexpr int32_t glu_slots = max_slots + max_rows;         // and the shared expert's rows
@@ -279,6 +281,8 @@ bool glu_finish(const float * gs, const float * us, int32_t n, int8_t * codes, f
 // deployed list, an unsupported row count or a null or misaligned pointer; return false after a failed launch
 // submission (the CUDA error is left for the caller).
 bool gate_up(fmt f, fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const gate_up_args & a, void * stream);
+// Largest B in 1..max_rows whose gate/up shared memory fits this build's per-block limit for (f, fg, fu).
+int32_t gate_up_max_rows(fmt f, fn::dense::fmt fg, fn::dense::fmt fu);
 bool down(fmt f, fmt fs, int32_t rows, const down_args & a, void * stream);
 
 // ME10: one device and stream: both logical shards' gate/up of one cache pass in one launch, 72 blocks, 36 a shard.
@@ -351,8 +355,8 @@ constexpr int32_t n_down_inst = 5;
 bool gate_up_inst(int32_t i, fmt & f, fn::dense::fmt & fg, fn::dense::fmt & fu, int32_t & first_layer);
 bool down_inst(int32_t i, fmt & f, fmt & fs, int32_t & first_layer);
 // ME1: the Q4 candidate's instantiations (experts_inst.h FN_EXPERTS_Q4_*), not deployed: the tests' list
-constexpr int32_t n_q4_gate_up_inst = 2;
-constexpr int32_t n_q4_down_inst = 4;
+constexpr int32_t n_q4_gate_up_inst = 4;
+constexpr int32_t n_q4_down_inst = 7;
 bool q4_gate_up_inst(int32_t i, fmt & f, fn::dense::fmt & fg, fn::dense::fmt & fu, int32_t & first_layer);
 bool q4_down_inst(int32_t i, fmt & f, fmt & fs, int32_t & first_layer);
 // ME7: the Q2 draft's instantiations (experts_inst.h FN_EXPERTS_DRAFT_Q2_*), opt-in: the tests' list

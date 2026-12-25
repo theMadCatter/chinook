@@ -146,7 +146,7 @@ template <fmt F, int DEPTH, int C> struct dn_fixed_walk {
     // DEPTH items a trip, so the ring slot of each is a constant (EX1 v1: moving slots waited for their loads)
     template <int B>
     __device__ __forceinline__ void run(dn_smem<C> & s, dn_slot<F> (&rg)[DEPTH], const uint32_t (&kv)[4],
-                                        uint32_t mz) const {
+                                        const uint32_t * iq3s_g, uint32_t mz) const {
         int32_t ul = g + dn_groups * DEPTH; // next unit to load
         for (int32_t k0 = 0; k0 < n_mine; k0 += DEPTH) {
 #pragma unroll
@@ -158,7 +158,7 @@ template <fmt F, int DEPTH, int C> struct dn_fixed_walk {
                 const dn_slot<F> v = rg[q];
                 rg[q] = load(min(ul, u_last), order_after(v.c[0].x, mz));
                 ul += dn_groups;
-                dn_codec<F>::template item<B, false>(s, v, sh_j5, sh_n, m.mask[u], m.slot_base[u], kv);
+                dn_codec<F>::template item<B, false>(s, v, sh_j5, sh_n, m.mask[u], m.slot_base[u], kv, iq3s_g);
             }
         }
     }
@@ -227,7 +227,7 @@ template <fmt F, int DEPTH, int NT, int C> struct dn_strided_walk {
     }
     template <int B>
     __device__ __forceinline__ void run(dn_smem<C> & s, dn_slot<F> (&rg)[DEPTH], const uint32_t (&kv)[4],
-                                        uint32_t mz) const {
+                                        const uint32_t * iq3s_g, uint32_t mz) const {
         pos p = pos_of(tid);
         int32_t il = tid + DEPTH * NT; // next item to load
         pos pl = p;
@@ -245,7 +245,7 @@ template <fmt F, int DEPTH, int NT, int C> struct dn_strided_walk {
                 rg[q] = load(il < n_items ? pl : last, order_after(v.c[0].x, mz));
                 il += NT;
                 pl = advance(pl);
-                dn_codec<F>::template item<B, false>(s, v, p.j5, p.n, m.mask[p.u], m.slot_base[p.u], kv);
+                dn_codec<F>::template item<B, false>(s, v, p.j5, p.n, m.mask[p.u], m.slot_base[p.u], kv, iq3s_g);
                 p = advance(p);
             }
         }
@@ -296,7 +296,7 @@ template <fmt F, int DEPTH, int C> struct dn_fixed_walk_x {
     }
     template <int B>
     __device__ __forceinline__ void run(dn_smem<C> & s, dn_slot<F> (&rg)[DEPTH], const uint32_t (&kv)[4],
-                                        uint32_t mz) const {
+                                        const uint32_t * iq3s_g, uint32_t mz) const {
         int32_t ul = g + dn_groups * DEPTH; // next unit to load
         for (int32_t k0 = 0; k0 < n_mine; k0 += DEPTH) {
 #pragma unroll
@@ -309,7 +309,7 @@ template <fmt F, int DEPTH, int C> struct dn_fixed_walk_x {
                 rg[q] = load(min(ul, u_last), order_after(v.c[0].x, mz));
                 ul += dn_groups;
                 if (!on_cpu(u)) {
-                    dn_codec<F>::template item<B, false>(s, v, sh_j5, sh_n, m.mask[u], m.slot_base[u], kv);
+                    dn_codec<F>::template item<B, false>(s, v, sh_j5, sh_n, m.mask[u], m.slot_base[u], kv, iq3s_g);
                 }
             }
         }
@@ -346,7 +346,7 @@ template <fmt F, int DEPTH, int NT, int C> struct dn_strided_walk_x : dn_strided
     }
     template <int B>
     __device__ __forceinline__ void run(dn_smem<C> & s, dn_slot<F> (&rg)[DEPTH], const uint32_t (&kv)[4],
-                                        uint32_t mz) const {
+                                        const uint32_t * iq3s_g, uint32_t mz) const {
         pos p = this->pos_of(this->tid);
         int32_t il = this->tid + DEPTH * NT; // next item to load
         pos pl = p;
@@ -366,7 +366,7 @@ template <fmt F, int DEPTH, int NT, int C> struct dn_strided_walk_x : dn_strided
                 pl = this->advance(pl);
                 if (!on_cpu(p.u)) {
                     dn_codec<F>::template item<B, false>(s, v, p.j5, p.n, this->m.mask[p.u], this->m.slot_base[p.u],
-                                                         kv);
+                                                         kv, iq3s_g);
                 }
                 p = this->advance(p);
             }
@@ -498,9 +498,10 @@ __global__ void __launch_bounds__(NT, 1) down_kernel(down_args a) {
     }
     __syncthreads();
 
-    walk.template run<B>(s, rg, kv, mz);
+    const uint32_t * iq3s_g = reinterpret_cast<const uint32_t *>(a.grids + iq3s_grid_off);
+    walk.template run<B>(s, rg, kv, iq3s_g, mz);
     if (walk.has_sh) {
-        dn_codec<FS>::template item<B, true>(s, shv, walk.sh_j5, walk.sh_n, (1u << B) - 1u, m.n_slots, kv);
+        dn_codec<FS>::template item<B, true>(s, shv, walk.sh_j5, walk.sh_n, (1u << B) - 1u, m.n_slots, kv, iq3s_g);
     }
     __syncthreads();
 
@@ -693,13 +694,14 @@ __global__ void __launch_bounds__(dn_codec<F>::threads, 1) down_kernel_lanes(
             // the staged slots, as down_kernel stores and converts them, once for the lane's vbs
             stage_lane_slots<F, FS, B, C, NT, n_raw_per, n_c16, n_raw16>(s, raw_v, m, tid);
         }
-        walk.template run<B>(s, rg, kv, mz);
+        const uint32_t * iq3s_g = reinterpret_cast<const uint32_t *>(a.grids + iq3s_grid_off);
+        walk.template run<B>(s, rg, kv, iq3s_g, mz);
         if (walk.has_sh) {
             if (sh_late) {
                 shv = dn_codec<FS>::load(a.sh_w + dn_code_off<FS>(walk.sh_j5, n0 + walk.sh_n),
                                          a.sh_w + dn_d_off<FS>(walk.sh_j5, n0 + walk.sh_n), 0u);
             }
-            dn_codec<FS>::template item<B, true>(s, shv, walk.sh_j5, walk.sh_n, (1u << B) - 1u, m.n_slots, kv);
+            dn_codec<FS>::template item<B, true>(s, shv, walk.sh_j5, walk.sh_n, (1u << B) - 1u, m.n_slots, kv, iq3s_g);
         }
         __syncthreads();
         // the weighted sum, route order, then the shared expert's term (down_kernel's); FMS2 item 6: a chunk of the
@@ -805,9 +807,10 @@ __device__ __forceinline__ void dn_run_vb(dn_smem<C> & s, const down_args & a, c
         shv = dn_codec<FS>::load(a.sh_w + dn_code_off<FS>(walk.sh_j5, n0 + walk.sh_n),
                                  a.sh_w + dn_d_off<FS>(walk.sh_j5, n0 + walk.sh_n), 0u);
     }
-    walk.template run<B>(s, rg, kv, mz);
+    const uint32_t * iq3s_g = reinterpret_cast<const uint32_t *>(a.grids + iq3s_grid_off);
+    walk.template run<B>(s, rg, kv, iq3s_g, mz);
     if (walk.has_sh) {
-        dn_codec<FS>::template item<B, true>(s, shv, walk.sh_j5, walk.sh_n, (1u << B) - 1u, m.n_slots, kv);
+        dn_codec<FS>::template item<B, true>(s, shv, walk.sh_j5, walk.sh_n, (1u << B) - 1u, m.n_slots, kv, iq3s_g);
     }
     __syncthreads();
     // the weighted sum, route order, then the shared expert's term; ME3: without the CPU's slots (X)
@@ -1037,6 +1040,9 @@ template <bool X, fmt F, fmt FS, int B> bool launch_down_x(const down_args & a, 
     down_kernel_vb<X, F, FS, B, depth, nt><<<n_sm, nt, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
 #else
+    if constexpr (fn::n_expert_used > fn::n_expert_used_train && smem > 96 * 1024) {
+        return false; // test-time top-k above trained: past 96 KiB a block at this capacity (max_rows caps decode at 5)
+    } else {
     static_assert(smem <= 96 * 1024, "one block's shared memory");
     static std::atomic<uint32_t> attr_done{0u};
     constexpr int32_t            nt = dn_codec<F>::threads;
@@ -1046,6 +1052,7 @@ template <bool X, fmt F, fmt FS, int B> bool launch_down_x(const down_args & a, 
     }
     down_kernel<X, F, FS, B, depth, nt><<<n_sm, nt, smem, st>>>(a);
     return cudaPeekAtLastError() == cudaSuccess;
+    }
 #endif
 }
 
@@ -1131,7 +1138,7 @@ static_assert(sizeof(q2d_dn_table) / sizeof(q2d_dn_table[0]) == n_draft_q2_down_
 
 // GGUF's bytes of 256 weights (the packed layout's but for the K-quants, whose scales are unpacked)
 int32_t gguf_block_bytes(fmt f) {
-    return f == fmt::q4_k ? 144 : f == fmt::q5_k ? 176 : gu_layout_k(f).block_bytes;
+    return f == fmt::q4_k ? 144 : f == fmt::q5_k ? 176 : f == fmt::iq4_xs ? 136 : gu_layout_k(f).block_bytes;
 }
 // get_scale_min_k4 (ggml-quants.c): sub-block j's 6-bit scale and min from a K-quant superblock's 12 scale bytes
 void scale_min_k4(int32_t j, const uint8_t * q, uint8_t & sc, uint8_t & mn) {
@@ -1177,6 +1184,8 @@ const char * fmt_name(fmt f) {
             return "Q5_1";
         case fmt::q6_k:
             return "Q6_K";
+        case fmt::iq4_xs:
+            return "IQ4_XS";
     }
     return "?";
 }
@@ -1207,8 +1216,11 @@ int64_t down_bytes(fmt f) {
            f == fmt::iq4_nl ? dn_codec<fmt::iq4_nl>::expert_bytes :
            f == fmt::q8_0   ? dn_codec<fmt::q8_0>::expert_bytes :
            f == fmt::q5_1   ? dn_codec<fmt::q5_1>::expert_bytes :
-           f == fmt::q5_k   ? dn_codec<fmt::q5_k>::expert_bytes :
-           f == fmt::q6_k   ? dn_codec<fmt::q6_k>::expert_bytes :
+           f == fmt::q4_k   ? (n_ff_card % 256 == 0 ? dn_codec<fmt::q4_k>::expert_bytes : 0) :
+           f == fmt::q5_k   ? (n_ff_card % 256 == 0 ? dn_codec<fmt::q5_k>::expert_bytes : 0) :
+           f == fmt::q6_k   ? (n_ff_card % 256 == 0 ? dn_codec<fmt::q6_k>::expert_bytes : 0) :
+           f == fmt::iq3_s  ? (n_ff_card % 256 == 0 ? dn_codec<fmt::iq3_s>::expert_bytes : 0) :
+           f == fmt::iq4_xs ? (n_ff_card % 256 == 0 ? dn_codec<fmt::iq4_xs>::expert_bytes : 0) :
                               0;
 }
 
@@ -1350,10 +1362,55 @@ bool pack_gate_up(fmt f, const uint8_t * gate, const uint8_t * up, size_t row_by
                         }
                         break;
                     }
+                    case fmt::iq4_xs: {
+                        // GGUF block_iq4_xs (136 B): FP16 d (0..1), u16 scales_h (2..3), scales_l[4] (4..7), qs[128] (8..135)
+                        uint16_t sh = 0;
+                        std::memcpy(&sh, blk + 2, 2);
+                        const uint8_t ls = static_cast<uint8_t>(
+                            ((blk[4 + ib / 2] >> (4 * (ib & 1))) & 0xfu) | (((sh >> (2 * ib)) & 3u) << 4));
+                        put(mc(mrow, 0), blk + 8 + 16 * ib, 16);
+                        put(tile + aux8_off(f) + int64_t(rec) * 8 + mrow, &ls, 1);
+                        break;
+                    }
+                    case fmt::q6_k: {
+                        // GGUF block_q6_K (210 B): ql[128] (0..127), qh[64] (128..191), scales[16] (192..207), FP16 d (208..209)
+                        const int32_t   half  = ib >> 2;
+                        const int32_t   quad  = ib & 3;
+                        const uint8_t * ql    = blk + half * 64 + ((quad & 1) ? 32 : 0);
+                        const uint8_t * qh    = blk + 128 + half * 32;
+                        const int32_t   ql_sh = (quad >= 2) ? 4 : 0;
+                        const int32_t   qh_sh = 2 * quad;
+                        uint8_t         q32[32];
+                        for (int32_t l = 0; l < 32; ++l) {
+                            q32[l] = static_cast<uint8_t>(((ql[l] >> ql_sh) & 0xfu) | (((qh[l] >> qh_sh) & 3u) << 4));
+                        }
+                        uint8_t ql_pk[16];
+                        for (int32_t t = 0; t < 16; ++t) {
+                            ql_pk[t] = static_cast<uint8_t>((q32[t] & 0xfu) | ((q32[t + 16] & 0xfu) << 4));
+                        }
+                        uint32_t hw[2] = {};
+                        for (int32_t sub = 0; sub < 2; ++sub) {
+                            uint32_t w = 0;
+                            for (int32_t wi = 0; wi < 4; ++wi) {
+                                for (int32_t b = 0; b < 4; ++b) {
+                                    w |= static_cast<uint32_t>((q32[16 * sub + 4 * wi + b] >> 4) & 3u) << (8 * b + 2 * wi);
+                                }
+                            }
+                            hw[sub] = w;
+                        }
+                        put(mc(0, mrow), blk + 192 + 2 * ib, 1);
+                        put(mc(0, 8 + mrow), blk + 192 + 2 * ib + 1, 1);
+                        put(mc(1 + 3 * (mrow / 2), 8 * (mrow & 1)), reinterpret_cast<const uint8_t *>(hw), 8);
+                        put(mc(2 + 3 * (mrow / 2) + (mrow & 1), 0), ql_pk, 16);
+                        if (ib == 0) {
+                            put(tile + d_off(f) + (sbk * 8 + rs) * 16 + 2 * mrow, blk + 208, 2);
+                        }
+                        break;
+                    }
                     default:
                         return false;
                 }
-                if (ib == 0 && f != fmt::q8_0 && f != fmt::q2_0) {
+                if (ib == 0 && f != fmt::q8_0 && f != fmt::q2_0 && f != fmt::q6_k) {
                     put(tile + d_off(f) + (sbk * 8 + rs) * 16 + 2 * mrow, blk, 2); // d
                 }
             }
@@ -1363,6 +1420,108 @@ bool pack_gate_up(fmt f, const uint8_t * gate, const uint8_t * up, size_t row_by
 }
 
 bool pack_down(fmt f, const uint8_t * down_rows_, size_t row_bytes, uint8_t * dst) {
+    if (f == fmt::iq3_s) {
+        if constexpr (n_ff_card % 256 != 0) {
+            return false;
+        } else {
+            constexpr int32_t n_sb = n_ff_card / 256;
+            if (down_rows_ == nullptr || dst == nullptr || row_bytes < size_t(n_sb) * 110) {
+                return false;
+            }
+            const int64_t d_plane = int64_t(n_item_k) * 1 * D * 16;
+            for (int32_t n = 0; n < D; ++n) {
+                const uint8_t * row = down_rows_ + size_t(n) * row_bytes;
+                for (int32_t sb = 0; sb < n_sb; ++sb) {
+                    const uint8_t * blk = row + size_t(sb) * 110;
+                    for (int32_t j = 0; j < 4; ++j) {
+                        const int32_t j5 = sb * 4 + j;
+                        uint8_t de[16] = {};
+                        std::memcpy(de, blk + 74 + 8 * j, 8);       // signs[8*j .. +7]
+                        std::memcpy(de + 8, blk + 66 + 2 * j, 2);   // qh[2*j .. +1]
+                        de[10] = blk[106 + j];                      // scales[j]
+                        std::memcpy(de + 12, blk, 2);               // FP16 d
+                        put(dst + (int64_t(j5) * D + n) * 16, blk + 2 + 16 * j, 16);
+                        put(dst + d_plane + (int64_t(j5) * D + n) * 16, de, 16);
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    if (f == fmt::iq4_xs) {
+        if constexpr (n_ff_card % 256 != 0) {
+            return false;
+        } else {
+            constexpr int32_t n_sb = n_ff_card / 256;
+            if (down_rows_ == nullptr || dst == nullptr || row_bytes < size_t(n_sb) * 136) {
+                return false;
+            }
+            const int64_t d_plane = int64_t(n_item_k) * 2 * D * 16;
+            for (int32_t n = 0; n < D; ++n) {
+                const uint8_t * row = down_rows_ + size_t(n) * row_bytes;
+                for (int32_t sb = 0; sb < n_sb; ++sb) {
+                    const uint8_t * blk = row + size_t(sb) * 136;
+                    uint16_t sh = 0;
+                    std::memcpy(&sh, blk + 2, 2);
+                    for (int32_t r = 0; r < 8; r += 2) {
+                        const int32_t j5 = sb * 4 + r / 2;
+                        const uint8_t ls0 = static_cast<uint8_t>(
+                            ((blk[4 + r / 2] >> (4 * (r & 1))) & 0xfu) | (((sh >> (2 * r)) & 3u) << 4));
+                        const uint8_t ls1 = static_cast<uint8_t>(
+                            ((blk[4 + (r + 1) / 2] >> (4 * ((r + 1) & 1))) & 0xfu) | (((sh >> (2 * (r + 1))) & 3u) << 4));
+                        uint8_t de[4];
+                        std::memcpy(de, blk, 2);
+                        de[2] = ls0;
+                        de[3] = ls1;
+                        put(dst + ((int64_t(j5) * 2 + 0) * D + n) * 16, blk + 8 + 16 * r, 16);
+                        put(dst + ((int64_t(j5) * 2 + 1) * D + n) * 16, blk + 8 + 16 * (r + 1), 16);
+                        put(dst + d_plane + (int64_t(j5) * D + n) * 4, de, 4);
+                    }
+                }
+            }
+            return true;
+        }
+    }
+    if (f == fmt::q4_k) {
+        if constexpr (n_ff_card % 256 != 0) {
+            return false;
+        } else {
+            constexpr int32_t n_sb = n_ff_card / 256;
+            if (down_rows_ == nullptr || dst == nullptr || row_bytes < size_t(n_sb) * 144) {
+                return false;
+            }
+            const int64_t d_plane = int64_t(n_item_k) * 2 * D * 16;
+            for (int32_t n = 0; n < D; ++n) {
+                const uint8_t * row = down_rows_ + size_t(n) * row_bytes;
+                for (int32_t sb = 0; sb < n_sb; ++sb) {
+                    const uint8_t * blk = row + size_t(sb) * 144;
+                    const uint8_t * qs  = blk + 16;
+                    for (int32_t r = 0; r < 8; r += 2) {
+                        const int32_t   j5 = sb * 4 + r / 2;
+                        const uint8_t * ql = qs + (r / 2) * 32;
+                        uint8_t         c0[16], c1[16];
+                        for (int32_t t = 0; t < 16; ++t) {
+                            c0[t] = static_cast<uint8_t>((ql[t] & 0xfu) | ((ql[t + 16] & 0xfu) << 4));
+                            c1[t] = static_cast<uint8_t>((ql[t] >> 4) | ((ql[t + 16] >> 4) << 4));
+                        }
+                        uint8_t sc0 = 0, m0 = 0, sc1 = 0, m1 = 0;
+                        scale_min_k4(r, blk + 4, sc0, m0);
+                        scale_min_k4(r + 1, blk + 4, sc1, m1);
+                        uint8_t de[8];
+                        std::memcpy(de, blk, 4); // FP16 d, FP16 dmin
+                        de[4] = sc0;
+                        de[5] = m0;
+                        de[6] = sc1;
+                        de[7] = m1;
+                        put(dst + ((int64_t(j5) * 2 + 0) * D + n) * 16, c0, 16);
+                        put(dst + ((int64_t(j5) * 2 + 1) * D + n) * 16, c1, 16);
+                        put(dst + d_plane + (int64_t(j5) * D + n) * 8, de, 8);
+                    }
+                }
+            }
+            return true;
+        }
+    }
     if (f == fmt::q5_k) {
         if constexpr (n_ff_card % 256 != 0) {
             return false;
@@ -1636,6 +1795,11 @@ bool gate_up_lanes_supported(fmt                        f,
         return false;
     }
 #endif
+    // a test-time top-k above trained (FNFL_QWEN4_TOPK): 4 lanes hold more ranks a block than a warp's lanes
+    // (launch_gate_up_lanes refuses them); report it before any lane is prepared so layer.cpp runs per-lane gate_up
+    if (fn::n_expert_used > fn::n_expert_used_train && lanes > 3) {
+        return false;
+    }
     for (int32_t k = 0; k < lanes; ++k) {
         gate_up_args p;
         const gate_up_args & y = a.s[k];
@@ -1683,6 +1847,10 @@ bool gate_up_lanes(fmt                        f,
             return detail::gate_up_lanes_q5_k(f, fg, fu, lanes, rows, a, st);
         case fmt::q8_0:
             return detail::gate_up_lanes_q8_0(f, fg, fu, lanes, rows, a, st);
+        case fmt::iq4_xs:
+            return detail::gate_up_lanes_iq4_xs(f, fg, fu, lanes, rows, a, st);
+        case fmt::q6_k:
+            return detail::gate_up_lanes_q6_k(f, fg, fu, lanes, rows, a, st);
         default:
             return detail::gate_up_lanes_iq2(f, fg, fu, lanes, rows, a, st);
     }
@@ -1713,9 +1881,55 @@ bool gate_up(fmt f, fn::dense::fmt fg, fn::dense::fmt fu, int32_t rows, const ga
             return detail::gate_up_q4_k(fg, fu, rows, a, st);
         case fmt::q5_k:
             return detail::gate_up_q5_k(fg, fu, rows, a, st);
+        case fmt::iq4_xs:
+            return detail::gate_up_iq4_xs(fg, fu, rows, a, st);
+        case fmt::q6_k:
+            return detail::gate_up_q6_k(fg, fu, rows, a, st);
         default:
             return false;
     }
+}
+
+int32_t gate_up_max_rows(fmt f, fn::dense::fmt fg, fn::dense::fmt fu) {
+    if (f == fmt::q2_0) {
+        return std::min(4, max_rows);
+    }
+#ifdef FNFL_PASCAL
+    constexpr int32_t smem_cap = pascal_smem_max;
+#elif defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
+    constexpr int32_t smem_cap = 64 * 1024;
+#else
+    constexpr int32_t smem_cap = 96 * 1024;
+#endif
+    const bool extra_iq3s = (fg == fn::dense::fmt::iq3_s || fu == fn::dense::fmt::iq3_s) && f != fmt::iq3_s;
+    const int32_t per_triple_grid = gu_layout_of(f).grid_len + (extra_iq3s ? 2048 : 0);
+#ifndef FNFL_HIP
+    const bool iq2 = f == fmt::iq2_xxs || f == fmt::iq2_xs || f == fmt::iq2_s;
+    // Non-HIP CUDA dispatches IQ2 formats at B >= 6 through gu_iq2 (4096-byte table + 2048-byte sgrid).
+    const int32_t wide_grid = iq2 ? (4096 + 2048) : per_triple_grid;
+#else
+    const int32_t wide_grid = per_triple_grid;
+#endif
+    constexpr int32_t x_meta_b = n_sub * 16;
+    for (int32_t b = max_rows; b >= 1; --b) {
+        const int32_t c = cap_of(b);
+#ifdef FNFL_PASCAL
+        const int32_t rbufs = 1;
+#elif defined(FNFL_HIP) || defined(FNFL_SMEM_64K)
+        const int32_t rbufs = b >= 6 ? 1 : 2;
+#else
+        const int32_t rbufs = 2;
+#endif
+        const int32_t meta_b = meta_order_of(c);
+        const int32_t max_ranks = (max_units_of(c) + n_sm - 1) / n_sm;
+        const int32_t list_b = (2 * (max_ranks + 2) + 15) / 16 * 16;
+        const int32_t grid_b = b >= 6 ? wide_grid : per_triple_grid;
+        const int32_t smem = grid_b + b * (x_codes + x_meta_b) + rbufs * b * 64 * red_stride * 4 + meta_b + list_b;
+        if (smem <= smem_cap) {
+            return b;
+        }
+    }
+    return 1;
 }
 
 bool write_meta(int32_t rows, const int32_t * ids, const class_table & cw, uint8_t * meta, void * stream) {
@@ -1814,7 +2028,8 @@ bool down(fmt f, fmt fs, int32_t rows, const down_args & a, void * stream) {
         !act_ok(a.glu, glu_slots, n_ff_card) || !aligned4(a.ids) || !aligned16(a.meta) || !aligned4(a.wts) ||
         !aligned4(a.sg) || !aligned4(a.out) || stream == nullptr || (a.status != nullptr && !aligned4(a.status)) ||
         !null_or_aligned(a.wt, 8) || (a.wt == nullptr && (a.ext_slots != 0 || a.ext_slots_d != nullptr)) ||
-        (a.ext_slots >> (n_used * rows)) != 0 || !null_or_aligned(a.ext_slots_d, 8)) {
+        (a.wt != nullptr && n_used * rows > 64) ||
+        (n_used * rows < 64 && (a.ext_slots >> (n_used * rows)) != 0) || !null_or_aligned(a.ext_slots_d, 8)) {
         return false;
     }
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
@@ -1965,6 +2180,7 @@ bool down_lanes_send(fmt                     f,
     }
     FN_EXPERTS_DOWN_INSTANCES(FN_EXPERTS_DN_CASE)
     FN_EXPERTS_Q4_DOWN_INSTANCES(FN_EXPERTS_DN_CASE)  // TTTS3 item 4: Q5_1 (Q8_0's entry is the deployed one's)
+    FN_EXPERTS_DRAFT_Q2_DOWN_INSTANCES(FN_EXPERTS_DN_CASE) // ME7: keep dispatch consistent with resident_down()
 #undef FN_EXPERTS_DN_CASE
     return false;
 }

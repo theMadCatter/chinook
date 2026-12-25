@@ -195,7 +195,7 @@ ex_ws carve_ex(uint8_t * p) {
 }
 
 bool ex1_fmt_of(const char * name, experts::fmt & f) {
-    for (int32_t i = 0; i <= (int32_t)experts::fmt::q6_k; ++i) {
+    for (int32_t i = 0; i <= (int32_t)experts::fmt::iq4_xs; ++i) {
         if (std::strcmp(experts::fmt_name((experts::fmt)i), name) == 0) {
             f = (experts::fmt)i;
             return true;
@@ -788,6 +788,7 @@ bool plan_stage(const std::string & model_path,
     sp.ple_ngram       = m.ple_ngram;
     sp.kv_q8           = kv_q8;
     sp.win             = m.win;
+    sp.qsa_cert        = fn::qsa::cert_enabled();
     fn::loader::file_state_params(m, sp);  // TTTS3: the Q4 file's head and PLE state, as the run load's
     p                  = stage_plan();
     for (int32_t c = 0; c < 2; ++c) {
@@ -804,7 +805,7 @@ bool plan_stage(const std::string & model_path,
                 b.allocation(c) * (model::slot_class(b.name) ? n_slots : 1);
         }
     }
-    for (const model::buffer_class & b : n_slots > 1 ? model::lane_classes() : std::vector<model::buffer_class>()) {
+    for (const model::buffer_class & b : n_slots > 1 ? model::lane_classes(sp.n_cells) : std::vector<model::buffer_class>()) {
         for (int32_t c = 0; c < 2; ++c) {
             p.lanes[c] += b.allocation(c);
         }

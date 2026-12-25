@@ -213,7 +213,9 @@ llama_tokens tokenize_with_images(const llama_vocab *                           
                                   const std::string &                              prompt,
                                   const std::vector<std::pair<int32_t, int32_t>> & grids,
                                   llama_token                                      image_token,
-                                  std::vector<int64_t> &                           cells);
+                                  std::vector<int64_t> &                           cells,
+                                  const char *                                     img_start = "<|vision_start|>",
+                                  const char *                                     img_end   = "<|vision_end|>");
 
 std::vector<server_tokens> tokenize_input_prompts(
                                         const llama_vocab * vocab,
@@ -238,19 +240,34 @@ struct server_chat_params {
     bool force_pure_content = false;
     // VIS1 Stage B: the engine reads images (FNFL with --mmproj): image_url parts with data URLs become media markers
     bool                               allow_image        = false;
+    int32_t                            max_images         = 16;
 };
 
 // VIS1 Stage B: the marker an image part leaves in the rendered prompt (the reference server's form)
 const char * get_media_marker();
 
-// VIS1 Stage B: images a request at most (fn/vision's limits; more is a 400)
+// VIS1 Stage B: default images a request at most (fn/vision's limits; more is a 400).
 // 16, not the reference's 8: an agent turn is one user upload plus its tool screenshots, and a client that batches
-// its tool results sends them in one request (measured on ours: 400s from pi turns carrying 9+ screenshots). The
-// request body limit below scales with this constant.
-constexpr int32_t max_request_images   = 16;
-// VIS1 Stage B: the request body limit with --mmproj (the ticket's "about 213 MB": eight 20 MB images in base64,
-// 8 x 26,666,668 bytes, plus 8 MiB for the rest of the request); without it httplib's default (100 MB) stands
-constexpr size_t  max_image_body_bytes = size_t(max_request_images) * ((20000000 + 2) / 3 * 4) + 8 * 1024 * 1024;
+// its tool results sends them in one request (measured on ours: 400s from pi turns carrying 9+ screenshots).
+// Configurable via --fnfl-max-images (1..1024).
+constexpr int32_t max_request_images        = 16;
+// VIS1 Stage B: default request body limit with --mmproj (~415 MiB for 16 images); auto-capped at 512 MiB when
+// --fnfl-max-images > 16 unless --fnfl-max-image-body-mb is given explicitly.
+constexpr size_t  max_image_body_bytes      = size_t(max_request_images) * ((20000000 + 2) / 3 * 4) + 8 * 1024 * 1024;
+constexpr size_t  max_image_body_auto_cap   = size_t(512) * 1024 * 1024;
+
+inline bool has_image_body_override(bool has_mmproj, int32_t limit_images, int32_t max_body_mb) {
+    return has_mmproj || limit_images > max_request_images || max_body_mb > 0;
+}
+
+inline size_t resolve_image_body_bytes(int32_t limit_images, int32_t max_body_mb) {
+    if (max_body_mb > 0) {
+        return size_t(max_body_mb) * 1024 * 1024;
+    }
+    const int32_t n = limit_images > 0 ? limit_images : max_request_images;
+    const size_t scaled = size_t(n) * ((20000000 + 2) / 3 * 4) + 8 * 1024 * 1024;
+    return scaled < max_image_body_auto_cap ? scaled : max_image_body_auto_cap;
+}
 
 // used by /completions endpoint
 json oaicompat_completion_params_parse(const json & body);
@@ -473,9 +490,39 @@ struct server_metrics {
     uint64_t n_draft_accepted    = 0; // Draft tokens actually accepted
     uint64_t n_draft_verif_steps = 0; // Total draft token verification steps by the target model
     std::vector<uint64_t> n_accepted_per_pos; // Accepted tokens per draft position
-    // J12 (adaptive depth): spec_d actually used per MTP speculative step + depth policy changes
-    uint64_t fnfl_adaptive_d_hist[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    // J12 (adaptive depth): spec_d actually used per speculative step (depths 1..15) + depth policy changes
+    uint64_t fnfl_adaptive_d_hist[16] = {};
     uint64_t fnfl_adaptive_changes   = 0;
+
+    // Metadata-only prompt-cache & admission observability (zero prompt text or token IDs)
+    struct fnfl_pc_metrics_t {
+        uint64_t n_admissions                  = 0;
+        uint64_t token_lcp_tokens              = 0;
+        uint64_t restored_ckpt_tokens          = 0;
+        uint64_t processed_tokens              = 0;
+        uint64_t ram_skipped_eligible          = 0; // eligible RAM blobs skipped solely due to e.size() <= n_slot_held
+        uint64_t ram_skipped_above_ckpt        = 0; // admissions where a skipped RAM blob was strictly > actual restored ckpt
+        uint64_t ram_skipped_above_ckpt_tokens = 0; // sum of (best_skipped_ram - restored_ckpt) for those admissions
+        uint64_t ram_adopts                    = 0;
+        uint64_t ram_adopt_tokens              = 0;
+        uint64_t ram_upload_bytes              = 0;
+        uint64_t disk_adopts                   = 0;
+        uint64_t disk_adopt_tokens             = 0;
+        uint64_t disk_upload_bytes             = 0;
+        uint64_t disk_misses                   = 0;
+        uint64_t n_dumps                       = 0;
+        uint64_t dump_bytes                    = 0;
+        // Live snapshot from fnfl_pc_store (populated on /metrics when --fnfl-pc-dir is active)
+        bool     disk_active                   = false;
+        uint64_t disk_entries                  = 0;
+        uint64_t disk_used_bytes               = 0;
+        uint64_t disk_quota_bytes              = 0;
+        uint64_t disk_puts                     = 0;
+        uint64_t disk_evictions                = 0;
+        uint64_t disk_quarantined              = 0;
+        uint64_t disk_write_dropped            = 0;
+        uint64_t disk_write_errors             = 0;
+    } fnfl_pc;
 
     void init() {
         t_start = ggml_time_us();

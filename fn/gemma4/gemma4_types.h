@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+struct fnfl_lora_adapter;
+
 namespace fn::gemma4 {
 
 enum class qfmt : int32_t {
@@ -360,6 +362,10 @@ struct card_ctx {
     int32_t * tiles   = nullptr; // [max_tiles][2 + 2 * k_moe_tb] (e_local, n, tok[], slot[]), [0] of tiles_n
     int32_t * tiles_n = nullptr; // [1]
     int32_t   max_tiles = 0;
+    int32_t * moe_exp_cnt  = nullptr; // [exp_n + 1] grouped-MoE per-expert token counts (+ cold tile count)
+    int32_t * moe_exp_off  = nullptr; // [exp_n] grouped-MoE offsets in grp_tok/grp_slot
+    int32_t * moe_grp_tok  = nullptr; // [mr * top_k] token indices sorted by hot local expert
+    int32_t * moe_grp_slot = nullptr; // [mr * top_k] pair slot indices sorted by hot local expert
     uint8_t * moe_hq  = nullptr; // [max_tiles][k_moe_tb][n_ff_exp] q8
     float *   moe_y   = nullptr; // [mr * top_k, D] the pairs' weighted down outputs
     float *   logits  = nullptr; // [k_max_b, vocab_n]
@@ -393,11 +399,14 @@ struct card_ctx {
     int32_t * h_argmax_id = nullptr; // pinned [k_max_b]
     float *   h_argmax_v  = nullptr;
     int32_t * h_drafts    = nullptr; // pinned [k_max_b]
+    int32_t * h_moe_cnt   = nullptr; // pinned [exp_n + 1]
+    int32_t * h_moe_off   = nullptr; // pinned [exp_n]
 
     p2p_card p2p;
 
-    void * stream = nullptr;
-    void * blas   = nullptr;
+    void * stream   = nullptr;
+    void * blas     = nullptr;
+    void * ev_route = nullptr;
     void * graph_target[k_max_b + 1] = {};
     // the chained assistant drafts + verify, one graph a draft depth d = 1 .. spec_d (index d; only spec_d is
     // captured unless the adaptive depth is on)
@@ -413,7 +422,8 @@ struct load_result {
 
 bool load_weights(const std::string & model_path, const std::string & draft_path, int32_t n_cards,
                   const int32_t * devices, int32_t n_ctx, int32_t swa_slack, hparams & hp, ahparams & ahp,
-                  std::vector<card_ctx> & cards, load_result & lr, std::string & err);
+                  std::vector<card_ctx> & cards, load_result & lr, std::string & err,
+                  const std::vector<fnfl_lora_adapter> * lora_adapters = nullptr);
 
 void free_card(card_ctx & c);
 

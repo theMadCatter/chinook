@@ -278,11 +278,12 @@ bool draft_select(pass_card & p, draft_card & d, std::string & err) {
     sa.depth = d.sel_depth;
     sa.max_cells = d.max_cells;
     sa.rope = fn::qsa::model_rope();
-    sa.ws = fn::qsa::carve(p.c.qsa_ws);
+    sa.ws = fn::qsa::carve(p.c.qsa_ws, p.c.qsa_ws_cells, p.c.qsa_ws_cert);
     sa.body = ws.sel_body;
     sa.offsets = ws.sel_off;
     sa.q_ahead = 1;
     sa.rope_off  = &p.desc->pos_off;  // MUP1 piece 5
+    sa.coarse = d.idx_coarse;
     if (!fn::qsa::select(1, sa, p.c.stream)) {
         return fail(err, "draft select");
     }
@@ -463,6 +464,15 @@ bool pick(pass_card & p, draft_card & d, int32_t j, bool decide, const use_count
         io.n_dtok = j;
         io.proposal = p.desc->argmax + j;
         if (!decide) {
+            if (j == 0) {
+                // Commit the previous target round's tokens into the penalty tables before draft step 0 reads them
+                // (no-op when f_pen is off, idempotent with the subsequent verify round's stage::apply).
+                fn::samp::decide_io aio;
+                aio.desc = p.desc;
+                if (!fn::samp::enqueue(fn::samp::stage::apply, 1, p.samp, aio, p.c.stream)) {
+                    return fail(err, "draft sampled pick apply");
+                }
+            }
             const fn::head::logits_args la = { rg.slot(r, fn::xchg::msg::hmix, hc_slot_of(u, u.sub)),
                                                rg.err(r),
                                                r,
@@ -524,6 +534,7 @@ bool index_update(pass_card & p, draft_card & d, int32_t rows, std::string & err
     ua.rope_off  = &p.desc->pos_off;  // MUP1 piece 5
     ua.rows = rows;
     ua.max_cells = d.max_cells;
+    ua.coarse = d.idx_coarse;
     if (p.c.kv != nullptr) { // ME6: the host-backed tier's key window (kv_tier.h)
         ua.keys = p.c.kv->keys(p.c.card, kv_tier::draft_attn);
         ua.shift = p.c.kv->shift(p.c.card);
@@ -741,11 +752,12 @@ bool joint_attn(draft_joint & J, int32_t j, const use_counters & u, std::string 
             sa.depth = dk.sel_depth;
             sa.max_cells = dk.max_cells;
             sa.rope = fn::qsa::model_rope();
-            sa.ws = fn::qsa::carve(p.c.qsa_ws);
+            sa.ws = fn::qsa::carve(p.c.qsa_ws, p.c.qsa_ws_cells, p.c.qsa_ws_cert);
             sa.body = J.sel_body[k];
             sa.offsets = J.sel_off[k];
             sa.q_ahead = 1;
             sa.rope_off  = &pk.desc->pos_off;  // MUP1 piece 5
+            sa.coarse = dk.idx_coarse;
             if (!fn::qsa::select(1, sa, p.c.stream)) {
                 return fail(err, "joint draft select");
             }
@@ -802,6 +814,16 @@ bool joint_pick_sampled(draft_joint & J, int32_t j, int32_t stage, int32_t rows,
         io[k].dtok = J.p[k]->desc->argmax;
         io[k].n_dtok = j;
         io[k].proposal = J.p[k]->desc->argmax + j;
+    }
+    if (j == 0 && stage == 0) {
+        // Commit each lane's previous target round tokens into its penalty tables before step 0 drafts (no-op if f_pen off).
+        for (int32_t k = 0; k < U; ++k) {
+            fn::samp::decide_io aio;
+            aio.desc = J.p[k]->desc;
+            if (!fn::samp::enqueue(fn::samp::stage::apply, 1, J.p[k]->samp, aio, p.c.stream)) {
+                return fail(err, "joint draft sampled pick apply");
+            }
+        }
     }
     if (!fn::samp::pick_lanes_stage(v, io, U, stage, p.c.stream)) {
         return fail(err, stage == 0 ? "joint draft sampled pick select" : "joint draft sampled pick decide");
@@ -1145,6 +1167,7 @@ bool catchup_index(catchup_joint & j, std::string & err) {
         x.rope_off                     = &p.desc->pos_off;  // MUP1 piece 5
         x.rows = fn::qsa::max_rows; // summary_update_lanes sizes grid by qsa::max_rows; device reads *rows[k] (1..5)
         x.max_cells = d.max_cells;
+        x.coarse = d.idx_coarse;
         rows[k] = &p.desc->rows;
     }
     if (!fn::qsa::summary_update_lanes(j.lanes, a, rows, j.p[0]->c.stream)) {
@@ -1235,6 +1258,12 @@ bool draft_index_init(model & m, int32_t card, draft_card & d, std::string & err
     const std::string dl = "L" + std::to_string(fn::n_layer);
     d.idx_keys = reinterpret_cast<uint16_t *>(class_part(m, XK, (dl + " keys").c_str(), card, err));
     d.idx_summ = reinterpret_cast<float *>(class_part(m, X, (dl + " summaries").c_str(), card, err));
+    if (const reserved_class * cc = m.state_class("draft index coarse (QSA_CERT)")) {
+        const int32_t pc = part_of(cc, (dl + " coarse").c_str());
+        if (pc >= 0) {
+            d.idx_coarse = cc->part_ptr(pc, card);
+        }
+    }
     d.sel_depth = reinterpret_cast<int32_t *>(class_part(m, X, "select depth", card, err));
     draft_index_weights w0;
     if (d.idx_keys == nullptr || d.idx_summ == nullptr || d.sel_depth == nullptr ||
@@ -1312,14 +1341,15 @@ bool draft_head_fill(model & m, const std::vector<int32_t> & subset, std::string
         return fail(err, "draft head: output.weight not placed");
     }
     const tensor_source & src = m.sources[size_t(oi)];
-    const uint8_t * vocab = src.file != nullptr ? src.file->data() + src.offset : nullptr;
+    const uint8_t * vocab = src.data();
     const bool            q8    = std::strcmp(m.tp(oi).format, "Q8_0") == 0;  // TTTS2: UD-Q4_K_XL
     const bool            q6_k  = std::strcmp(m.tp(oi).format, "Q6_K") == 0;
     const int64_t         hb    = fn::head::draft_head_bytes(NV, q8, q6_k);
     const fn::dense::fmt  hf    = q8 ? fn::dense::fmt::q8_0 : q6_k ? fn::dense::fmt::q6_k : fn::dense::fmt::q5_k;
-    if (vocab != nullptr &&
-        (src.row_bytes != fn::dense::row_bytes(hf, D) ||
-         src.offset + uint64_t(src.row_bytes) * fn::head::n_vocab > src.file->size())) {
+    const bool            fits  = src.owned != nullptr
+                                      ? (uint64_t(src.row_bytes) * fn::head::n_vocab <= src.owned_bytes)
+                                      : (src.file != nullptr && src.offset + uint64_t(src.row_bytes) * fn::head::n_vocab <= src.file->size());
+    if (vocab != nullptr && (src.row_bytes != fn::dense::row_bytes(hf, D) || !fits)) {
         return fail(err, "draft head: output.weight is not Q5_K, Q6_K or Q8_0 rows in its file");
     }
     std::vector<int32_t> ids(size_t(NV), 0);
@@ -1352,6 +1382,10 @@ bool draft_head_fill(model & m, const std::vector<int32_t> & subset, std::string
 
 bool draft_init(model & m, const pass_card & p, draft_card & d, std::string & err) {
     d = draft_card();
+    if (m.skip_draft) {
+        err = "draft_init: MTP draft weights were skipped at load";
+        return false;
+    }
     const int32_t card = p.c.card;
     if (!resolve_draft_weights(m, card, d.w, err)) {
         return false;
